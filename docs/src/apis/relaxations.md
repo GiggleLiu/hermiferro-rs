@@ -9,5 +9,6 @@ NCTSSoS.MomentProblem
 
 ```@docs
 NCTSSoS.sos_dualize
+NCTSSoS.sos_moments
 NCTSSoS.SOSProblem
 ```

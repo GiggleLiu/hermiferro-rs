@@ -16,6 +16,7 @@ using Test
     include("moment_linear.jl")
     include("lowering.jl")
     include("sos.jl")
+    include("sos_native.jl")
     include("sparsity.jl")
     include("symmetry.jl")
     include("pauli_chains.jl")

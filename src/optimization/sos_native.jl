@@ -84,6 +84,7 @@ end
 function _sos_dualize_native(mp::MomentProblem)
     L = mp.linear
     C = _sos_coeff_type(L)
+    C <: Complex || return nothing
     RC = _sos_real_type(L)
     iszero(mp.objective - adjoint(mp.objective)) || return nothing
     for (cone, mat) in mp.constraints
@@ -129,13 +130,14 @@ function _sos_dualize_native(mp::MomentProblem)
 
     @objective(model, Max, first(matches))
     equalities = @constraint(model, matches[2:end] .== 0)
+    moment_keys = L.moments
     model.ext[:NCTSSoS_sos_moments] = function (result_index)
         # The conic dual of max f₀ subject to fᵢ = 0 minimizes the original
         # moment objective with the equality dual as the moment parameter.
         parameters = RC[one(RC); [dual(eq; result=result_index) for eq in equalities]]
         return Dict(
             key => sum(parameters[row] * direction for (row, direction) in coordinates[idx])
-            for (idx, key) in enumerate(L.moments)
+            for (idx, key) in enumerate(moment_keys)
         )
     end
     return SOSProblem(model, length(L.moments))
