@@ -91,8 +91,14 @@ const E9_DENSE_SPARSE_ATOL = 1e-3
             (12, CORRELATED_PIPELINE_ORACLES.E9_sparse_n12_d2),
         )
             _, _, pop = build_e9_chained_singular_polydisc_problem(n)
+            # The scaled n=12 instance needs tighter COSMO stopping tolerances.
+            optimizer = if n == 12 && @isdefined(cosmo_test_optimizer)
+                cosmo_test_optimizer(; eps_abs=1e-10, eps_rel=1e-10)
+            else
+                SOLVER
+            end
             config = SolverConfig(
-                optimizer=SOLVER,
+                optimizer=optimizer,
                 order=2,
                 cs_algo=MF(),
                 ts_algo=NoElimination()
