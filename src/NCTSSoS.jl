@@ -134,6 +134,7 @@ include("sympleq/SympleQ.jl")
 include("optimization/fermionic_irreps.jl")
 include("optimization/fermionic_spin.jl")
 include("optimization/sos.jl")
+include("optimization/sos_native.jl")
 include("optimization/interface.jl")
 include("optimization/gns.jl")
 include("optimization/flat_extension.jl")
@@ -161,7 +162,7 @@ export SparsityResult, compute_sparsity
 export particle_number_constraint
 
 # Solver Interface
-export cs_nctssos, cs_nctssos_higher, build_jump_model, reconstruct, gns_reconstruct, GNSResult
+export cs_nctssos, cs_nctssos_higher, build_jump_model, sos_moments, reconstruct, gns_reconstruct, GNSResult
 export FlatnessResult, test_flatness, flat_extend
 export RobustnessReport, robustness_report
 export build_pqg_moment_data

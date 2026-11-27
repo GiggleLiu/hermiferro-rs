@@ -92,7 +92,7 @@ end
 # =============================================================================
 
 """
-    sos_dualize(mp::MomentProblem{A,T,M,P}) where {A,T,M,P} -> SOSProblem
+    sos_dualize(mp::MomentProblem; representation=:real) -> SOSProblem
 
 Convert a symbolic moment problem into its dual SOS (Sum of Squares) problem.
 
@@ -118,6 +118,12 @@ are embedded as real 2n x 2n PSD constraints using the standard construction:
 H in HPSD <=> [Re(H), -Im(H); Im(H), Re(H)] in PSD
 ```
 
+With `representation=:complex`, Hermitian SOS problems with an adjoint
+orbit basis use JuMP's `HermitianPSDCone` and match coefficients in independent
+real moment coordinates. JuMP bridges the Hermitian cones for optimizers that
+only support real PSD cones. Real problems and problems without a supported
+orbit basis use the default formulation.
+
 # Examples
 ```julia
 mp = moment_relax(pop, corr_sparsity, term_sparsities)
@@ -129,15 +135,45 @@ obj = objective_value(sos.model)
 
 See also: [`MomentProblem`](@ref), [`moment_relax`](@ref), [`SOSProblem`](@ref)
 """
-function sos_dualize(mp::MomentProblem{A,TI,M,P}) where {A<:AlgebraType, TI<:Integer, M<:NormalMonomial{A,TI}, P<:Polynomial{A,TI}}
-    if _is_real_moment_problem(mp)
-        return _sos_dualize_real(mp)
-    elseif _is_complex_problem(A)
-        return _sos_dualize_hermitian(mp)
-    else
+function sos_dualize(
+    mp::MomentProblem{A,TI,M,P};
+    representation::Symbol=:real,
+) where {A<:AlgebraType, TI<:Integer, M<:NormalMonomial{A,TI}, P<:Polynomial{A,TI}}
+    _check_sos_representation(representation)
+    if _is_real_moment_problem(mp) || !_is_complex_problem(A)
         return _sos_dualize_real(mp)
     end
+    if representation == :complex
+        native = _sos_dualize_native(mp)
+        native === nothing || return native
+    end
+    return _sos_dualize_hermitian(mp)
 end
+
+function _check_sos_representation(representation::Symbol)
+    representation in (:real, :complex) ||
+        throw(ArgumentError("Unsupported representation $(repr(representation)); expected :real or :complex"))
+    return nothing
+end
+
+"""
+    sos_moments(result; result_index=1)
+
+Recover the canonical moment dictionary from the coefficient equality duals of
+a solved SOS model built with `representation=:complex`. The keys are the same
+as in `solve_moment_problem(...).monomap`. Accepts a `PolyOptResult`,
+`SOSProblem`, or its JuMP model. Returns `nothing` when the real SOS or primal
+formulation was used. The optimizer must provide a dual solution.
+"""
+function sos_moments(model::GenericModel; result_index::Int=1)
+    extract = get(model.ext, :NCTSSoS_sos_moments, nothing)
+    extract === nothing && return nothing
+    dual_status(model; result=result_index) in (MOI.FEASIBLE_POINT, MOI.NEARLY_FEASIBLE_POINT) ||
+        throw(ArgumentError("Recovering SOS moments requires a dual solution at result index $result_index."))
+    return extract(result_index)
+end
+
+sos_moments(sos::SOSProblem; kwargs...) = sos_moments(sos.model; kwargs...)
 
 
 # =============================================================================
@@ -320,8 +356,8 @@ real PSD constraints without complex embedding.
 # Returns
 - `SOSProblem`: The dual SOS problem
 """
-function sos_dualize(mp::StateMomentProblem{A,ST,TI,M,P}) where {A<:AlgebraType, ST<:StateType, TI<:Integer, M<:NCStateWord{ST,A,TI}, P<:NCStatePolynomial}
-    # State polynomial optimization uses real PSD constraints
+function sos_dualize(mp::StateMomentProblem; representation::Symbol=:real)
+    _check_sos_representation(representation)
     return _sos_dualize_state(mp)
 end
 

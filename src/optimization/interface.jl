@@ -101,6 +101,8 @@ function PolyOptResult(
     )
 end
 
+sos_moments(result::PolyOptResult; kwargs...) = sos_moments(result.model; kwargs...)
+
 # Show for regular polynomials (ST = Nothing)
 function Base.show(io::IO, result::PolyOptResult{T,A,TI,P,M,Nothing}) where {T,A,TI,P,M}
     _show_poly_opt_result(io, result, "")
@@ -258,6 +260,9 @@ For ordinary complex-algebra polynomial problems (`PauliAlgebra`, `FermionicAlge
   zero constraints are first split into Hermitian real/imaginary components when
   needed, so non-Hermitian equalities still reach the dual path through an
   explicit Hermitian decomposition instead of being modeled implicitly.
+- With `dualize=true, representation=:complex`, supported Hermitian problems use
+  the native SOS formulation. Use [`sos_moments`](@ref) to recover moments from
+  its coefficient equality duals.
 
 Returns a named tuple `(objective, model, n_unique_elements, status)`.
 
@@ -272,11 +277,11 @@ function solve_sdp(
     orphan_policy::Symbol=:error,
 )
     if dualize
-        if formulation != :moment_variables || representation != :real || orphan_policy != :error
-            throw(ArgumentError("Moment lowering options apply only with dualize=false; SOS relowering is deferred."))
+        if formulation != :moment_variables || orphan_policy != :error
+            throw(ArgumentError("Moment formulation and orphan policy options require dualize=false."))
         end
 
-        sos_problem = sos_dualize(moment_problem)
+        sos_problem = sos_dualize(moment_problem; representation=representation)
         set_optimizer(sos_problem.model, optimizer)
         optimize!(sos_problem.model)
         status = _check_solver_status(sos_problem.model)
@@ -524,6 +529,9 @@ Solve a polynomial optimization problem using the CS-NCTSSOS method with correla
 
 # Keyword Arguments
 - `dualize::Bool=true`: Whether to dualize the moment relaxation to a sum-of-squares problem
+- `representation::Symbol=:real`: With `dualize=true`, pass `:complex` to use
+  Hermitian SOS cones where supported. Use [`sos_moments`](@ref) on the result
+  to recover the canonical moment map.
 
 # Returns
 - `PolyOptResult`: Result containing the objective value, correlative sparsity structure, and term sparsity information
