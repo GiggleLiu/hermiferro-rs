@@ -72,13 +72,74 @@ function _project_native_sos_form!(projected, form, L, coordinates)
     return nothing
 end
 
-function _native_sos_zero!(matches, model, projected, part)
-    any(value -> !iszero(part(value)), values(projected)) || return nothing
-    multiplier = @variable(model, set_string_name=false)
-    for (row, coefficient) in projected
-        add_to_expression!(matches[row], -part(coefficient), multiplier)
-    end
+function _append_native_sos_zero_row!(zero_rows, projected, part)
+    row = [index => part(value) for (index, value) in projected if !iszero(part(value))]
+    isempty(row) || push!(zero_rows, row)
     return nothing
+end
+
+function _native_sos_zero_rows(mp, L::MomentLinearData{K,C}, coordinates) where {K,C}
+    RC = _sos_real_type(L)
+    zero_rows = Vector{Pair{Int,RC}}[]
+    projected = Dict{Int,C}()
+    for (cone, mat) in mp.constraints
+        cone == :Zero || continue
+        # The physical moment coordinates supply the adjoint phase of each
+        # original entry. Its real and imaginary parts are scalar equations.
+        for j in axes(mat, 2), i in 1:j
+            form = _linearize_moment_polynomial(K, C, mat[i, j])
+            _project_native_sos_form!(projected, form, L, coordinates)
+            _append_native_sos_zero_row!(zero_rows, projected, real)
+            i == j || _append_native_sos_zero_row!(zero_rows, projected, imag)
+        end
+    end
+
+    for block in L.psd_blocks_lin
+        block.meta.cone == :PSD || continue
+        # A real PSD block also requires zero imaginary entries.
+        for j in 1:block.size, i in 1:j-1
+            _project_native_sos_form!(projected, block.entries[i, j], L, coordinates)
+            _append_native_sos_zero_row!(zero_rows, projected, imag)
+        end
+    end
+    return zero_rows
+end
+
+function _eliminate_native_sos_zeros!(coordinates, n_coordinates, zero_rows)
+    dependents = [Int[] for _ in 1:n_coordinates]
+    remaining = length.(zero_rows)
+    pending = findall(==(1), remaining)
+    for (row_index, row) in enumerate(zero_rows), (coordinate, _) in row
+        push!(dependents[coordinate], row_index)
+    end
+
+    pinned = falses(n_coordinates)
+    next = 1
+    while next <= length(pending)
+        row_index = pending[next]
+        next += 1
+        remaining[row_index] == 1 || continue
+        index = findfirst(term -> !pinned[first(term)], zero_rows[row_index])
+        coordinate = first(zero_rows[row_index][index])
+        # Coordinate 1 is the identity, fixed to one. Preserve any scalar
+        # constraint on it so infeasibility reaches the solver.
+        coordinate == 1 && continue
+        pinned[coordinate] = true
+        for dependent in dependents[coordinate]
+            remaining[dependent] -= 1
+            remaining[dependent] == 1 && push!(pending, dependent)
+        end
+    end
+
+    active_indices = cumsum(.!pinned)
+    active_indices[pinned] .= 0
+    for i in eachindex(coordinates)
+        coordinates[i] = map(coordinates[i]) do (coordinate, direction)
+            index = active_indices[coordinate]
+            iszero(index) ? (1 => zero(direction)) : (index => direction)
+        end
+    end
+    return active_indices, n_coordinates - count(pinned)
 end
 
 function _sos_dualize_native(mp::MomentProblem)
@@ -95,8 +156,11 @@ function _sos_dualize_native(mp::MomentProblem)
     orbit_data = _native_sos_coordinates(L)
     orbit_data === nothing && return nothing
     coordinates, n_coordinates = orbit_data
+    zero_rows = _native_sos_zero_rows(mp, L, coordinates)
+    active_indices, n_active = _eliminate_native_sos_zeros!(coordinates, n_coordinates, zero_rows)
+
     model = GenericModel{RC}()
-    matches = [zero(GenericAffExpr{RC,GenericVariableRef{RC}}) for _ in 1:n_coordinates]
+    matches = [zero(GenericAffExpr{RC,GenericVariableRef{RC}}) for _ in 1:n_active]
     projected = Dict{Int,C}()
 
     _project_native_sos_form!(projected, L.objective_lin, L, coordinates)
@@ -106,25 +170,15 @@ function _sos_dualize_native(mp::MomentProblem)
 
     for block in L.psd_blocks_lin
         _native_sos_gram!(matches, model, block, L, coordinates)
-        if block.meta.cone == :PSD
-            # A real PSD block also requires zero imaginary entries.
-            for j in 1:block.size, i in 1:j-1
-                _project_native_sos_form!(projected, block.entries[i, j], L, coordinates)
-                _native_sos_zero!(matches, model, projected, imag)
-            end
-        end
     end
 
-    K = typeof(L.identity)
-    for (cone, mat) in mp.constraints
-        cone == :Zero || continue
-        # Use the original entry so the adjoint phase in its real and imaginary
-        # parts is supplied by the physical moment coordinates.
-        for j in axes(mat, 2), i in 1:j
-            form = _linearize_moment_polynomial(K, C, mat[i, j])
-            _project_native_sos_form!(projected, form, L, coordinates)
-            _native_sos_zero!(matches, model, projected, real)
-            i == j || _native_sos_zero!(matches, model, projected, imag)
+    for row in zero_rows
+        any(term -> !iszero(active_indices[first(term)]), row) || continue
+        multiplier = @variable(model, set_string_name=false)
+        for (coordinate, coefficient) in row
+            index = active_indices[coordinate]
+            iszero(index) && continue
+            add_to_expression!(matches[index], -coefficient, multiplier)
         end
     end
 

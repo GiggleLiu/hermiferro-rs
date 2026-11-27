@@ -77,6 +77,50 @@ using Test, NCTSSoS, JuMP
         @test moments[moment_key(b_dag[1])] ≈ -1 atol=1e-6
     end
 
+    @testset "Zero rows eliminate pinned complex coordinates" begin
+        _, (b, b_dag) = create_bosonic_variables(1:3)
+        u, v, w = (ComplexF64(1) * monomial for monomial in b)
+        u_re, u_im = (u + adjoint(u)) / 2, (u - adjoint(u)) / (2im)
+        v_re, v_im = (v + adjoint(v)) / 2, (v - adjoint(v)) / (2im)
+        w_re = (w + adjoint(w)) / 2
+        objective = -u_re - w_re + 7 * u_im + 3 * v_re
+        identity = one(objective)
+        z = zero(objective)
+        cross_term = 2 * u_im + im * (v_re + u_im)
+        affine = v_re + w_re - 0.25 * identity
+        coupled = u_re + v_im
+        redundant = u_im + v_re
+        constraints = [
+            (:HPSD, [identity u; adjoint(u) identity]),
+            (:HPSD, [identity v; adjoint(v) identity]),
+            (:HPSD, [identity w; adjoint(w) identity]),
+            (:Zero, reshape([redundant], 1, 1)),
+            (:Zero, [z cross_term; adjoint(cross_term) z]),
+            (:Zero, reshape([affine], 1, 1)),
+            (:Zero, reshape([coupled], 1, 1)),
+        ]
+        mp = NCTSSoS.MomentProblem(objective, constraints, [one(b[1]); b; b_dag], 7)
+        sos = NCTSSoS.sos_dualize(mp; representation=:complex)
+
+        # Three 2x2 Hermitian Gram blocks, one affine row and one coupled row.
+        @test num_variables(sos.model) == 14
+        @test num_constraints(sos.model, AffExpr, JuMP.MOI.EqualTo{Float64}) == 4
+        set_optimizer(sos.model, SOLVER)
+        optimize!(sos.model)
+        NCTSSoS._check_solver_status(sos.model)
+
+        moments = sos_moments(sos)
+        @test objective_value(sos.model) ≈ -1.25 atol=1e-6
+        @test expectation(objective, moments) ≈ -1.25 atol=1e-6
+        @test iszero(imag(moments[moment_key(b[1])]))
+        @test iszero(real(moments[moment_key(b[2])]))
+        @test moments[moment_key(b[2])] ≈ -1.0im atol=1e-6
+        @test real(moments[moment_key(b[3])]) ≈ 0.25 atol=1e-6
+        for zero_poly in (cross_term, affine, coupled, redundant)
+            @test abs(expectation(zero_poly, moments)) ≤ 1e-6
+        end
+    end
+
     @testset "Real and state problems use their real SOS formulations" begin
         reg, (u,) = create_unipotent_variables([("u", 1:1)])
         config = SolverConfig(optimizer=SOLVER, order=1)
