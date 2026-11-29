@@ -1,0 +1,220 @@
+name: Release Page and Docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Format, clippy, and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: make check FEATURES=ffi,experimental-projection
+
+  docs:
+    name: Build documentation PDFs
+    runs-on: ubuntu-latest
+    env:
+      TYPST_VERSION: "0.15.1"
+      TYPST_SHA256: "a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Python dependencies and Typst
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-numpy python3-matplotlib xz-utils >/dev/null
+          python3 -c "import numpy, matplotlib"
+          curl -fsSL -o typst.tar.xz \
+            "https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/typst-x86_64-unknown-linux-musl.tar.xz"
+          echo "${TYPST_SHA256}  typst.tar.xz" | sha256sum -c -
+          tar -xJf typst.tar.xz
+          echo "$PWD/typst-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - name: Build manual, tutorial, and design note
+        run: make pdfs
+      - name: Upload documentation PDFs
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs-pdfs
+          path: |
+            docs/build/hermiferro-manual.pdf
+            docs/build/hermiferro-tutorial.pdf
+            docs/build/hermiferro-note.pdf
+          if-no-files-found: error
+
+  binaries:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            features: ffi,experimental-projection,native-lapack
+            libname: libhermiferro.dylib
+            smoke: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            features: ffi,experimental-projection,native-lapack
+            libname: libhermiferro.dylib
+            smoke: false
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            features: ffi,experimental-projection
+            libname: libhermiferro.so
+            smoke: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            features: ffi,experimental-projection
+            libname: hermiferro.dll
+            smoke: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Read crate version
+        id: meta
+        shell: bash
+        run: |
+          version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Build CLI and shared library
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cargo build --release --locked -j1 --bin hermiferro --target "${{ matrix.target }}" --features "${{ matrix.features }}"
+            cargo rustc --release --locked -j1 --lib --target "${{ matrix.target }}" --features "${{ matrix.features }}" \
+              -- -C link-arg=-Wl,-install_name,@rpath/libhermiferro.dylib
+          else
+            cargo build --release --locked -j1 --target "${{ matrix.target }}" --features "${{ matrix.features }}"
+          fi
+      - name: Package Unix archive
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          pkg="hermiferro-v${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/${pkg}"
+          cp "target/${{ matrix.target }}/release/hermiferro" "dist/${pkg}/hermiferro"
+          cp "target/${{ matrix.target }}/release/${{ matrix.libname }}" "dist/${pkg}/${{ matrix.libname }}"
+          chmod 755 "dist/${pkg}/hermiferro" "dist/${pkg}/${{ matrix.libname }}"
+          cp LICENSE README.md THIRD_PARTY_NOTICES.md "dist/${pkg}/"
+          file "dist/${pkg}/hermiferro" "dist/${pkg}/${{ matrix.libname }}"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+          if [ "${{ matrix.smoke }}" = "true" ]; then
+            tmp="$(mktemp -d)"
+            tar -xzf "dist/${pkg}.tar.gz" -C "$tmp"
+            (cd "$tmp" && "./${pkg}/hermiferro" --version)
+            rm -rf "$tmp"
+          fi
+      - name: Package Windows archives
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $pkg = "hermiferro-v${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          $stage = Join-Path "dist" $pkg
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\hermiferro.exe" (Join-Path $stage "hermiferro.exe")
+          Copy-Item "target\${{ matrix.target }}\release\hermiferro.dll" (Join-Path $stage "hermiferro.dll")
+          Copy-Item "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md" $stage
+          $zip = Join-Path "dist" "$pkg.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          python -c "import tarfile, pathlib; p=pathlib.Path('dist')/'$pkg'; tf=tarfile.open(f'dist/{p.name}.tar.gz','w:gz'); [tf.add(f, arcname=f'{p.name}/{f.name}') for f in sorted(p.iterdir())]; tf.close()"
+          $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("hermiferro-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+          Expand-Archive -Path $zip -DestinationPath $tmp -Force
+          & (Join-Path $tmp "$pkg\hermiferro.exe") --version
+          Remove-Item $tmp -Recurse -Force
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/hermiferro-v*.tar.gz
+            dist/hermiferro-v*.zip
+          if-no-files-found: error
+
+  site:
+    name: Assemble release page
+    needs: [check, docs, binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download documentation PDFs
+        uses: actions/download-artifact@v4
+        with:
+          name: docs-pdfs
+          path: artifacts/docs
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: artifacts/releases
+      - name: Configure Pages
+        if: github.event_name != 'pull_request'
+        id: pages
+        uses: actions/configure-pages@v5
+      - name: Build static site
+        run: |
+          base_url="${{ steps.pages.outputs.base_url }}"
+          if [ -z "$base_url" ]; then
+            owner="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+            base_url="https://${owner}.github.io/${{ github.event.repository.name }}"
+          fi
+          python3 pages/build.py \
+            --docs-dir artifacts/docs \
+            --releases-dir artifacts/releases \
+            --require-releases \
+            --base-url "$base_url" \
+            --out _site
+          cp -f artifacts/releases/hermiferro-v*.tar.gz _site/releases/
+          python3 tools/generate_artifacts_toml.py \
+            --releases-dir _site/releases \
+            --base-url "$base_url" \
+            --require-all \
+            --output _site/releases/Artifacts.toml
+          ls -lh _site _site/docs _site/releases
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: [site]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

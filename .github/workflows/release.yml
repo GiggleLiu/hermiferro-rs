@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  binaries:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            features: ffi,experimental-projection,native-lapack
+            libname: libhermiferro.dylib
+            backend: native
+            smoke: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            features: ffi,experimental-projection,native-lapack
+            libname: libhermiferro.dylib
+            backend: native
+            smoke: false
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            features: ffi,experimental-projection
+            libname: libhermiferro.so
+            backend: portable
+            smoke: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            features: ffi,experimental-projection
+            libname: hermiferro.dll
+            backend: portable
+            smoke: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Read crate version
+        id: meta
+        shell: bash
+        run: |
+          version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Build Unix CLI and shared library
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cargo build --release --locked -j1 --bin hermiferro --target "${{ matrix.target }}" --features "${{ matrix.features }}"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cargo rustc --release --locked -j1 --lib --target "${{ matrix.target }}" --features "${{ matrix.features }}" \
+              -- -C link-arg=-Wl,-install_name,@rpath/libhermiferro.dylib
+          else
+            cargo build --release --locked -j1 --lib --target "${{ matrix.target }}" --features "${{ matrix.features }}"
+          fi
+      - name: Package and smoke-test Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          pkg="hermiferro-v${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/${pkg}"
+          cp "target/${{ matrix.target }}/release/hermiferro" "dist/${pkg}/hermiferro"
+          cp "target/${{ matrix.target }}/release/${{ matrix.libname }}" "dist/${pkg}/${{ matrix.libname }}"
+          chmod 755 "dist/${pkg}/hermiferro" "dist/${pkg}/${{ matrix.libname }}"
+          cp LICENSE README.md THIRD_PARTY_NOTICES.md "dist/${pkg}/"
+          file "dist/${pkg}/hermiferro" "dist/${pkg}/${{ matrix.libname }}"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+          if [ "${{ matrix.smoke }}" = "true" ]; then
+            tmp="$(mktemp -d)"
+            tar -xzf "dist/${pkg}.tar.gz" -C "$tmp"
+            (cd "$tmp" && "./${pkg}/hermiferro" --version)
+            python3 tools/test_ffi_library.py --library "$tmp/${pkg}/${{ matrix.libname }}" --backend "${{ matrix.backend }}" --block-schur true
+            python3 tools/test_ffi_library.py --library "$tmp/${pkg}/${{ matrix.libname }}" --backend "${{ matrix.backend }}" --block-schur false
+            rm -rf "$tmp"
+          fi
+      - name: Build, package, and smoke-test Windows archives (.tar.gz + .zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked -j1 --target "${{ matrix.target }}" --features "${{ matrix.features }}"
+          $pkg = "hermiferro-v${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          $stage = Join-Path "dist" $pkg
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\hermiferro.exe" (Join-Path $stage "hermiferro.exe")
+          Copy-Item "target\${{ matrix.target }}\release\hermiferro.dll" (Join-Path $stage "hermiferro.dll")
+          Copy-Item "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md" $stage
+          Compress-Archive -Path $stage -DestinationPath "dist\$pkg.zip" -Force
+          python -c "import tarfile, pathlib; p=pathlib.Path('dist')/'$pkg'; tf=tarfile.open(f'dist/{p.name}.tar.gz','w:gz'); [tf.add(f, arcname=f'{p.name}/{f.name}') for f in sorted(p.iterdir())]; tf.close()"
+          & (Join-Path $stage "hermiferro.exe") --version
+          python tools/test_ffi_library.py --library (Join-Path $stage "hermiferro.dll") --backend portable --block-schur true
+          python tools/test_ffi_library.py --library (Join-Path $stage "hermiferro.dll") --backend portable --block-schur false
+      - name: Upload release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/hermiferro-v*.tar.gz
+            dist/hermiferro-v*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release & Artifacts.toml
+    needs: [binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Generate Artifacts.toml and SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          python3 tools/generate_artifacts_toml.py \
+            --releases-dir dist \
+            --url-prefix "https://github.com/${{ github.repository }}/releases/download/${tag}" \
+            --version "${version}" \
+            --require-all \
+            --output dist/Artifacts.toml
+          (cd dist && sha256sum hermiferro-v*.tar.gz hermiferro-v*.zip Artifacts.toml > SHA256SUMS.txt)
+          cat dist/Artifacts.toml
+          cat dist/SHA256SUMS.txt
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" dist/hermiferro-v*.tar.gz dist/hermiferro-v*.zip dist/Artifacts.toml dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${tag}" dist/hermiferro-v*.tar.gz dist/hermiferro-v*.zip dist/Artifacts.toml dist/SHA256SUMS.txt \
+              --title "hermiferro ${tag}" \
+              --notes "Prebuilt stripped CLI and C ABI libraries (\`libhermiferro\`) for macOS (arm64, x86_64), Linux (x86_64), and Windows (x86_64), plus ready-to-use Julia \`Artifacts.toml\` (lazy = true)."
+          fi

@@ -1,0 +1,60 @@
+[package]
+name = "hermiferro"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+description = "Native real, complex Hermitian, and second-order cone semidefinite solver in pure Rust"
+homepage = "https://github.com/GiggleLiu/hermiferro-rs"
+repository = "https://github.com/GiggleLiu/hermiferro-rs"
+readme = "README.md"
+keywords = ["semidefinite", "optimization", "hermitian", "sdp", "interior-point"]
+categories = ["science", "mathematics", "command-line-utilities"]
+include = [
+  "/Cargo.toml",
+  "/Cargo.lock",
+  "/LICENSE",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/THIRD_PARTY_NOTICES.md",
+  "/src/**",
+  "/tests/**",
+  "/examples/**",
+  "/docs/api.md",
+  "/docs/ffi.md",
+  "/docs/input-format.md",
+  "/docs/native-lapack.md",
+  "/docs/release.md",
+]
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[profile.release]
+strip = "symbols"
+
+[features]
+default = []
+experimental-projection = []
+native-lapack = []
+ffi = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+colmat = { version = "0.34.0", default-features = false, features = ["std", "linalg", "sparse-linalg"] }
+num-complex = "0.4"
+
+[[example]]
+name = "ipm_worker"
+test = true
+
+[[example]]
+name = "projection_worker"
+required-features = ["experimental-projection"]
+test = false
+
+[[example]]
+name = "hermitian_eigen_bench"
+required-features = ["native-lapack"]
+test = false

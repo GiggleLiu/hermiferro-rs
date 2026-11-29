@@ -1,0 +1,1105 @@
+//! Exact Gram KKT elimination with implicit PSD scaling and a dense constraint system.
+//! The fast path requires disjoint nonempty equality supports, proving full row rank.
+use crate::ipm::{
+    CompositeCone, ConeBlock, ConeSpec, CscMatrix, IpmSettings, KktSolver, LinearSolverInfo,
+    ProblemData,
+};
+use crate::linalg::{Matrix, SpdFactor};
+use crate::schur::{MAX_SCHUR_BYTES, SparseSchur};
+use crate::schur_factor::{
+    SPARSE_DENSITY_DENOMINATOR, SPARSE_DENSITY_NUMERATOR, SparseSchurSolver,
+};
+use crate::structured_kkt::{SchurBackend, StructuredKkt};
+use crate::{BlockPsdEquality, Error, Result, SparseCoo, block_diagonal::PsdBlockDiagonal};
+
+struct Layout {
+    n: usize,
+    eq: usize,
+    sides: Vec<usize>,
+    d: Vec<f64>,
+    // F = E D^-1, in equality-row COO order.
+    f: SparseCoo,
+}
+impl Layout {
+    fn new(a: &CscMatrix, cones: &[ConeSpec]) -> Result<Self> {
+        let mut eq = 0;
+        let mut sides = Vec::new();
+        for (index, cone) in cones.iter().enumerate() {
+            match cone {
+                ConeSpec::Zero(m) if index == 0 => eq = *m,
+                ConeSpec::RealPsd(n) if *n > 0 => sides.push(*n),
+                ConeSpec::Nonnegative(n) => sides.extend(std::iter::repeat_n(1, *n)),
+                _ => {
+                    return Err(Error::new(
+                        "block Schur requires equality and PSD/diagonal cones",
+                    ));
+                }
+            }
+        }
+        let n = sides.iter().try_fold(0usize, |sum, &n| {
+            sum.checked_add(crate::psd_width(n)?)
+                .ok_or_else(|| Error::new("block Schur dimension overflow"))
+        })?;
+        if n == 0 || a.n != n || a.m != n + eq {
+            return Err(Error::new(
+                "block Schur requires one variable per cone coordinate",
+            ));
+        }
+        let mut d = vec![0.; n];
+        let mut counts = vec![0usize; eq];
+        let mut f = SparseCoo {
+            shape: [eq, n],
+            row: Vec::new(),
+            col: Vec::new(),
+            value: Vec::new(),
+        };
+        for (col, diagonal) in d.iter_mut().enumerate() {
+            let mut equality = None;
+            for k in a.colptr[col]..a.colptr[col + 1] {
+                let row = a.rowval[k];
+                let value = a.nzval[k];
+                if !value.is_finite() {
+                    return Err(Error::new("nonfinite block Schur data"));
+                }
+                if value == 0. {
+                    continue;
+                }
+                if row < eq {
+                    if equality.replace(row).is_some() {
+                        return Err(Error::new(
+                            "block Schur requires disjoint equality supports",
+                        ));
+                    }
+                    counts[row] += 1;
+                    f.row.push(row);
+                    f.col.push(col);
+                    f.value.push(value);
+                } else {
+                    if row != eq + col || *diagonal != 0. || value >= 0. {
+                        return Err(Error::new(
+                            "block Schur requires an exact negative diagonal cone selector",
+                        ));
+                    }
+                    *diagonal = -value;
+                }
+            }
+            if *diagonal == 0. {
+                return Err(Error::new("block Schur cone selector omits a variable"));
+            }
+        }
+        if counts.contains(&0) {
+            return Err(Error::new("block Schur equality support is empty"));
+        }
+        for (v, &col) in f.value.iter_mut().zip(&f.col) {
+            *v /= d[col];
+        }
+        crate::finite(&f.value, "scaled block constraints")?;
+        Ok(Self { n, eq, sides, d, f })
+    }
+    fn f_mul(&self, x: &[f64], out: &mut [f64]) {
+        out.fill(0.);
+        for ((&row, &col), &v) in self.f.row.iter().zip(&self.f.col).zip(&self.f.value) {
+            out[row] += v * x[col];
+        }
+    }
+    fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
+        out.fill(0.);
+        for ((&row, &col), &v) in self.f.row.iter().zip(&self.f.col).zip(&self.f.value) {
+            out[col] += v * y[row];
+        }
+    }
+}
+
+pub(crate) fn eligible(a: &CscMatrix, b: &[f64], cones: &[ConeSpec]) -> bool {
+    Layout::new(a, cones).is_ok_and(|l| b.len() == a.m && b[l.eq..].iter().all(|&v| v == 0.))
+}
+
+pub(crate) enum SchurStorage {
+    Dense {
+        buffer: Option<Matrix>,
+        factor: Option<SpdFactor>,
+    },
+    Sparse(Box<SparseSchurSolver>),
+}
+
+pub(crate) struct BlockKktBackend {
+    layout: Layout,
+    scaling: PsdBlockDiagonal,
+    assembler: SparseSchur,
+    schur_storage: SchurStorage,
+    diagonal: Vec<f64>,
+    identity_diag: Vec<f64>,
+    identity_active: bool,
+    threads: usize,
+}
+
+impl BlockKktBackend {
+    pub(crate) fn new_with_options(
+        data: &ProblemData,
+        max_schur_bytes: usize,
+        threads: usize,
+    ) -> Result<Self> {
+        let layout = Layout::new(&data.a, &data.cones)?;
+        if data.b[layout.eq..].iter().any(|&v| v != 0.) {
+            return Err(Error::new("block Schur requires zero cone offsets"));
+        }
+        let (n, eq) = (layout.n, layout.eq);
+        let form = BlockPsdEquality {
+            b_matrix: layout.f.clone(),
+            b: vec![0.; eq],
+            c: vec![0.; n],
+            blocks: layout.sides.clone(),
+            scales: crate::expected_scales(&layout.sides, n)?,
+            objective_offset: 0.,
+            source_objective_sign: 1,
+        };
+        let scaling = PsdBlockDiagonal::identity(&layout.sides)?;
+        let assembler = SparseSchur::new(&form)?;
+        let dense_bytes = crate::schur::required_bytes(eq)?;
+        let dense_fits = dense_bytes <= max_schur_bytes;
+        let dense_lower = eq.saturating_mul(eq.saturating_add(1)) / 2;
+        let mut sparse_selected = None;
+        if eq > 0 && layout.sides.len() > 1 {
+            let abort_nnz = dense_fits.then_some(
+                dense_lower.saturating_mul(SPARSE_DENSITY_NUMERATOR) / SPARSE_DENSITY_DENOMINATOR,
+            );
+            if let Some(col_rows) = assembler.row_cooccurrence(abort_nnz)
+                && let Ok(solver) = SparseSchurSolver::try_new(eq, &col_rows, max_schur_bytes)
+                && (!dense_fits || (eq >= 128 && solver.nnz_l().saturating_mul(4) < dense_lower))
+            {
+                sparse_selected = Some(solver);
+            }
+        }
+        let schur_storage = if let Some(sparse) = sparse_selected {
+            SchurStorage::Sparse(Box::new(sparse))
+        } else if dense_fits {
+            SchurStorage::Dense {
+                buffer: Some(Matrix::zeros(eq, eq)),
+                factor: None,
+            }
+        } else if max_schur_bytes == MAX_SCHUR_BYTES {
+            return Err(Error::new(
+                "block Schur matrix exceeds the 512 MiB allocation guard",
+            ));
+        } else {
+            return Err(Error::new(format!(
+                "block Schur matrix requires {dense_bytes} bytes, exceeding guard {max_schur_bytes}"
+            )));
+        };
+        let mut identity_diag = vec![0.0; eq];
+        for (&r, &v) in layout.f.row.iter().zip(&layout.f.value) {
+            identity_diag[r] += v * v;
+        }
+        Ok(Self {
+            layout,
+            scaling,
+            assembler,
+            schur_storage,
+            diagonal: vec![0.; n],
+            identity_diag,
+            identity_active: false,
+            threads: threads.max(1),
+        })
+    }
+}
+
+impl SchurBackend for BlockKktBackend {
+    fn dims(&self) -> (usize, usize) {
+        (self.layout.n, self.layout.eq)
+    }
+
+    fn diagonal(&self) -> &[f64] {
+        &self.layout.d
+    }
+
+    fn f_mul(&self, x: &[f64], out: &mut [f64]) {
+        self.layout.f_mul(x, out);
+    }
+
+    fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
+        self.layout.ft_mul(y, out);
+    }
+
+    fn use_affine_slack_recovery(&self) -> bool {
+        // Exact Gram selector rows recover slack without amplifying roundoff
+        // through the ill-conditioned cone scaling near an SDP boundary.
+        true
+    }
+
+    fn refresh(&mut self, cones: &CompositeCone) -> Result<()> {
+        // Invalidate before any scaling or assembly operation can fail. The
+        // old factor's allocation is safe to overwrite because refinement uses
+        // the sparse original KKT operator, not the assembled Schur matrix.
+        self.identity_active = false;
+        match &mut self.schur_storage {
+            SchurStorage::Dense { buffer, factor } => {
+                if let Some(old_factor) = factor.take() {
+                    *buffer = Some(old_factor.into_matrix());
+                }
+            }
+            SchurStorage::Sparse(sparse) => sparse.invalidate(),
+        }
+        let mut block = 0;
+        let check_identity = matches!(self.schur_storage, SchurStorage::Dense { .. })
+            && self.layout.eq >= 32
+            && self.identity_diag.iter().all(|&d| d.is_finite() && d > 0.0);
+        let mut all_identity = check_identity;
+        for cone in cones.iter() {
+            match cone {
+                ConeBlock::Zero(_) => {}
+                ConeBlock::RealPsd(psd) => {
+                    let g = psd.congruence_scaling();
+                    if all_identity {
+                        all_identity = is_identity_matrix(psd.degree(), g);
+                    }
+                    self.scaling.set_block_column_major(block, g)?;
+                    block += 1;
+                }
+                ConeBlock::Nonnegative(nn) => {
+                    let len = nn.numel();
+                    nn.get_hs(&mut self.diagonal[..len]);
+                    for i in 0..len {
+                        let h = self.diagonal[i];
+                        if !h.is_finite() || h <= 0. {
+                            return Err(Error::new("invalid diagonal cone scaling"));
+                        }
+                        if h != 1.0 {
+                            all_identity = false;
+                        }
+                        self.scaling.set_block_column_major(block, &[h.sqrt()])?;
+                        block += 1;
+                    }
+                }
+                ConeBlock::HermitianPsd(_) | ConeBlock::SecondOrder(_) => {
+                    return Err(Error::new("unsupported cone in block Schur update"));
+                }
+            }
+        }
+        if block != self.layout.sides.len() {
+            return Err(Error::new("changed block Schur cone layout"));
+        }
+        let eq = self.layout.eq;
+        if all_identity && eq > 0 {
+            self.identity_active = true;
+            return Ok(());
+        }
+        match &mut self.schur_storage {
+            SchurStorage::Dense { buffer, factor } => {
+                // A failed owned factorization may consume its damaged allocation.
+                // A later valid refresh allocates safely under the unchanged size guard.
+                let schur = buffer.get_or_insert_with(|| Matrix::zeros(eq, eq));
+                // Both native DPOTRF and portable faer LLT read only this triangle.
+                // Refinement evaluates the original implicit KKT operator instead.
+                self.assembler.assemble_blocks_lower_parallel_into(
+                    &self.scaling,
+                    schur,
+                    self.threads,
+                )?;
+                if eq > 0 {
+                    let schur = buffer.take().expect("assembled Schur buffer");
+                    *factor = Some(SpdFactor::from_checked_lower_owned(schur)?);
+                }
+            }
+            SchurStorage::Sparse(sparse) => {
+                self.assembler
+                    .assemble_blocks_sparse_into(&self.scaling, sparse)?;
+                if eq > 0 {
+                    sparse.factorize()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn solve_schur_in_place(&self, rhs: &mut Matrix) -> Result<()> {
+        if self.identity_active {
+            if rhs.nrows() != self.identity_diag.len() {
+                return Err(Error::new("SPD solve matrix dimension mismatch"));
+            }
+            for c in 0..rhs.ncols() {
+                let col = rhs.col_as_slice_mut(c);
+                for (v, &d) in col.iter_mut().zip(&self.identity_diag) {
+                    *v /= d;
+                }
+            }
+            return crate::linalg::check_finite(rhs);
+        }
+        match &self.schur_storage {
+            SchurStorage::Dense { factor, .. } => factor
+                .as_ref()
+                .ok_or_else(|| Error::new("missing block Schur factor"))?
+                .solve_matrix_in_place(rhs),
+            SchurStorage::Sparse(sparse) => sparse.solve_in_place(rhs),
+        }
+    }
+
+    fn apply_scaling(&mut self, x: &[f64], out: &mut [f64]) -> Result<()> {
+        self.scaling.apply(x, out)
+    }
+
+    fn solver_info(&self) -> LinearSolverInfo {
+        let nnz_l = match &self.schur_storage {
+            SchurStorage::Dense { .. } => self.layout.eq * (self.layout.eq + 1) / 2,
+            SchurStorage::Sparse(sparse) => sparse.nnz_l(),
+        };
+        LinearSolverInfo {
+            name: "block-schur",
+            nnz_l,
+        }
+    }
+}
+
+fn is_identity_matrix(n: usize, g: &[f64]) -> bool {
+    if g.len() != n.saturating_mul(n) {
+        return false;
+    }
+    for j in 0..n {
+        let col = &g[j * n..(j + 1) * n];
+        for (i, &v) in col.iter().enumerate() {
+            let expected = if i == j { 1.0 } else { 0.0 };
+            if v != expected {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+type BlockKkt = StructuredKkt<BlockKktBackend>;
+
+pub(crate) fn factory_with_options(
+    data: &ProblemData,
+    _cones: &CompositeCone,
+    _settings: &IpmSettings,
+    max_schur_bytes: usize,
+    threads: usize,
+) -> std::result::Result<Box<dyn KktSolver>, String> {
+    let backend = BlockKktBackend::new_with_options(data, max_schur_bytes, threads)
+        .map_err(|e| e.to_string())?;
+    let solver = StructuredKkt::new(backend).map_err(|e| e.to_string())?;
+    Ok(Box::new(solver))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selector(e: &[Vec<f64>], d: &[f64]) -> CscMatrix {
+        let mut colptr = vec![0];
+        let mut rowval = Vec::new();
+        let mut nzval = Vec::new();
+        for (j, &diagonal) in d.iter().enumerate() {
+            for (i, row) in e.iter().enumerate() {
+                if row[j] != 0. {
+                    rowval.push(i);
+                    nzval.push(row[j]);
+                }
+            }
+            rowval.push(e.len() + j);
+            nzval.push(-diagonal);
+            colptr.push(nzval.len());
+        }
+        CscMatrix::new(e.len() + d.len(), d.len(), colptr, rowval, nzval)
+    }
+
+    // Independent scalar-loop congruence, including explicit svec conversion.
+    fn reference_h(sides: &[usize], blocks: &[Vec<f64>], v: &[f64]) -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for (&side, g) in sides.iter().zip(blocks) {
+            let mut x = vec![0.; side * side];
+            let mut k = offset;
+            for j in 0..side {
+                for i in 0..=j {
+                    let value = v[k] / if i == j { 1. } else { 2_f64.sqrt() };
+                    x[i + j * side] = value;
+                    x[j + i * side] = value;
+                    k += 1;
+                }
+            }
+            for j in 0..side {
+                for i in 0..=j {
+                    let mut value = 0.;
+                    for a in 0..side {
+                        for b in 0..side {
+                            value += g[i + a * side] * x[a + b * side] * g[b + j * side];
+                        }
+                    }
+                    out.push(value * if i == j { 1. } else { 2_f64.sqrt() });
+                }
+            }
+            offset = k;
+        }
+        out
+    }
+
+    fn check_solves(cones: &[ConeSpec], e: Vec<Vec<f64>>, d: Vec<f64>, blocks: Vec<Vec<f64>>) {
+        let layout = Layout::new(&selector(&e, &d), cones).unwrap();
+        let mut scaling = PsdBlockDiagonal::identity(&layout.sides).unwrap();
+        for (i, g) in blocks.iter().enumerate() {
+            scaling.set_block_column_major(i, g).unwrap();
+        }
+        let form = BlockPsdEquality {
+            b_matrix: layout.f.clone(),
+            b: vec![0.; layout.eq],
+            c: vec![0.; layout.n],
+            blocks: layout.sides.clone(),
+            scales: crate::expected_scales(&layout.sides, layout.n).unwrap(),
+            objective_offset: 0.,
+            source_objective_sign: 1,
+        };
+        let assembler = SparseSchur::new(&form).unwrap();
+        let mut schur = Matrix::zeros(layout.eq, layout.eq);
+        assembler
+            .assemble_blocks_into(&scaling, &mut schur)
+            .unwrap();
+        let factor = if layout.eq == 0 {
+            None
+        } else {
+            Some(SpdFactor::from_checked_symmetric(&schur).unwrap())
+        };
+        let n = layout.n;
+        let eq = layout.eq;
+        let backend = BlockKktBackend {
+            layout,
+            scaling,
+            assembler,
+            schur_storage: SchurStorage::Dense {
+                buffer: None,
+                factor,
+            },
+            diagonal: vec![0.; n],
+            identity_diag: vec![1.; eq],
+            identity_active: false,
+            threads: 1,
+        };
+        let mut solver = BlockKkt::new(backend).unwrap();
+        let size = 2 * n + eq;
+        for seed in 0..5 {
+            let rhs: Vec<f64> = (0..size)
+                .map(|i| (((i * 13 + seed * 7) % 23) as f64 - 11.) / 7.)
+                .collect();
+            let mut solution = vec![0.; size];
+            BlockKkt::solve_once(&mut solver.backend, &rhs, &mut solution, &mut solver.work)
+                .unwrap();
+            let y = &solution[n..n + eq];
+            let v = &solution[n + eq..];
+            let hv = reference_h(&solver.backend.layout.sides, &blocks, v);
+            let mut actual = vec![0.; size];
+            for j in 0..n {
+                actual[j] = e.iter().zip(y).map(|(row, yi)| row[j] * yi).sum::<f64>() - d[j] * v[j];
+                actual[n + eq + j] = -d[j] * solution[j] - hv[j];
+            }
+            for (i, row) in e.iter().enumerate() {
+                actual[n + i] = row.iter().zip(&solution[..n]).map(|(a, x)| a * x).sum();
+            }
+            for (i, (&got, &want)) in actual.iter().zip(&rhs).enumerate() {
+                assert!(
+                    (got - want).abs() < 2e-11 * (1. + want.abs()),
+                    "KKT row {i}: {got} != {want}"
+                );
+            }
+            let mut error = vec![0.; size];
+            let norm = BlockKkt::residual(
+                &mut solver.backend,
+                &rhs,
+                &solution,
+                &mut error,
+                &mut solver.work,
+            )
+            .unwrap();
+            assert!(norm < 2e-11);
+            // A wrong candidate must produce the actual full-system residual too.
+            solution[0] += 0.25;
+            BlockKkt::residual(
+                &mut solver.backend,
+                &rhs,
+                &solution,
+                &mut error,
+                &mut solver.work,
+            )
+            .unwrap();
+            assert!((error[n + eq] - 0.25 * d[0]).abs() < 2e-11);
+        }
+    }
+
+    #[test]
+    fn arbitrary_rhs_mixed_psd_scalar_nonuniform_selector() {
+        check_solves(
+            &[
+                ConeSpec::Zero(2),
+                ConeSpec::RealPsd(2),
+                ConeSpec::Nonnegative(2),
+            ],
+            vec![vec![1.2, 0., -0.7, 0., 0.], vec![0., 2.1, 0., -1.3, 0.8]],
+            vec![0.3, 2.7, 1.4, 0.8, 3.2],
+            vec![vec![2.0, 0.6, 0.6, 1.3], vec![0.7], vec![1.8]],
+        );
+    }
+
+    #[test]
+    fn arbitrary_rhs_multiple_psd_blocks() {
+        check_solves(
+            &[
+                ConeSpec::Zero(2),
+                ConeSpec::RealPsd(2),
+                ConeSpec::RealPsd(2),
+            ],
+            vec![
+                vec![1., 0., -2., 0.5, 0., 0.],
+                vec![0., -0.8, 0., 0., 1.7, 0.4],
+            ],
+            vec![0.4, 1.1, 2.3, 0.7, 3.1, 1.8],
+            vec![vec![1.4, -0.35, -0.35, 2.2], vec![2.3, 0.8, 0.8, 1.1]],
+        );
+    }
+
+    #[test]
+    fn equality_free_and_identity_initialization() {
+        check_solves(
+            &[ConeSpec::RealPsd(2)],
+            vec![],
+            vec![0.2, 1.7, 3.],
+            vec![vec![1.6, 0.4, 0.4, 0.9]],
+        );
+        check_solves(
+            &[ConeSpec::Zero(1), ConeSpec::RealPsd(2)],
+            vec![vec![1., -2., 0.5]],
+            vec![0.2, 1.7, 3.],
+            vec![vec![1., 0., 0., 1.]],
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_or_rank_deficient_layouts() {
+        let cones = [ConeSpec::Zero(2), ConeSpec::Nonnegative(2)];
+        assert!(Layout::new(&selector(&[vec![1., 0.], vec![2., 1.]], &[1., 1.]), &cones).is_err());
+        assert!(Layout::new(&selector(&[vec![1., 1.], vec![0., 0.]], &[1., 1.]), &cones).is_err());
+        let scalar = [ConeSpec::Nonnegative(2)];
+        for d in [[0., 1.], [-1., 1.], [f64::NAN, 1.], [f64::INFINITY, 1.]] {
+            assert!(Layout::new(&selector(&[], &d), &scalar).is_err());
+        }
+        assert!(Layout::new(&selector(&[], &[1., 1.]), &[ConeSpec::HermitianPsd(2)]).is_err());
+        assert!(Layout::new(&selector(&[], &[1., 1.]), &[ConeSpec::RealPsd(2)]).is_err());
+        let off_diagonal = CscMatrix::new(2, 2, vec![0, 1, 2], vec![1, 0], vec![-1., -1.]);
+        assert!(Layout::new(&off_diagonal, &scalar).is_err());
+        let a = selector(&[], &[1., 1.]);
+        assert!(eligible(&a, &[0., 0.], &scalar));
+        assert!(!eligible(&a, &[0., 1.], &scalar));
+        assert!(!eligible(&a, &[0.], &scalar));
+    }
+
+    fn real_scaling_fixture() -> (BlockKkt, CompositeCone, IpmSettings, ProblemData) {
+        let types = vec![
+            ConeSpec::Zero(2),
+            ConeSpec::RealPsd(3),
+            ConeSpec::Nonnegative(2),
+        ];
+        let e = vec![
+            vec![1.2, 0., -0.7, 0., 1.8, 0., 0.4, 0.],
+            vec![0., 2.1, 0., -1.3, 0., 0.8, 0., -2.],
+        ];
+        let a = selector(&e, &[0.3, 2.7, 1.4, 0.8, 3.2, 0.6, 1.1, 4.]);
+        let settings = IpmSettings::default();
+        let mut cones = CompositeCone::new(&types, true);
+        let mut b = vec![0.; 10];
+        b[0] = 1.;
+        b[1] = -0.4;
+        let mut data = ProblemData::new(&[0.3; 8], &a, &b, &types, &settings);
+        data.equilibrate(&cones, &settings);
+        let backend = BlockKktBackend::new_with_options(&data, MAX_SCHUR_BYTES, 1).unwrap();
+        let solver = BlockKkt::new(backend).unwrap();
+        assert!(
+            solver
+                .backend
+                .layout
+                .d
+                .iter()
+                .any(|v| (v - solver.backend.layout.d[0]).abs() > 1e-3)
+        );
+        let rt = 2_f64.sqrt();
+        // Strictly diagonally dominant SPD matrices S and Z that do not commute.
+        let s = [0., 0., 3., 0.4 * rt, 2., -0.2 * rt, 0.3 * rt, 1.5, 1.3, 2.8];
+        let z = [
+            0.,
+            0.,
+            1.8,
+            -0.3 * rt,
+            2.7,
+            0.2 * rt,
+            0.5 * rt,
+            2.1,
+            0.7,
+            1.6,
+        ];
+        assert!(cones.update_scaling(&s, &z));
+        (solver, cones, settings, data)
+    }
+
+    fn assert_real_kkt_residual(
+        data: &ProblemData,
+        cones: &mut CompositeCone,
+        rhs: &[f64],
+        x: &[f64],
+        z: &[f64],
+    ) {
+        let mut lhs_x = vec![0.; data.n];
+        let mut lhs_z = vec![0.; data.m];
+        let mut h = vec![0.; data.m];
+        cones.mul_hs(&mut h, z);
+        for j in 0..data.n {
+            for k in data.a.colptr[j]..data.a.colptr[j + 1] {
+                let row = data.a.rowval[k];
+                lhs_x[j] += data.a.nzval[k] * z[row];
+                lhs_z[row] += data.a.nzval[k] * x[j];
+            }
+        }
+        for i in 0..data.m {
+            lhs_z[i] -= h[i];
+        }
+        for (i, (&actual, &expected)) in lhs_x.iter().chain(&lhs_z).zip(rhs).enumerate() {
+            assert!(
+                (actual - expected).abs() < 5e-10 * (1. + expected.abs()),
+                "real NT KKT row {i}: {actual} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_nt_scaling_matches_cone_operator_and_trait_solves() {
+        let (mut solver, mut cones, settings, data) = real_scaling_fixture();
+        let rhs: Vec<f64> = (0..data.n + data.m)
+            .map(|i| ((i * 7 % 19) as f64 - 9.) / 5.)
+            .collect();
+        solver.set_rhs(&rhs[..data.n], &rhs[data.n..]);
+        assert!(
+            !solver.solve(None, None, &settings),
+            "must update factors before solving"
+        );
+        assert!(solver.update(&cones, &settings));
+        for seed in 0..3 {
+            let v: Vec<f64> = (0..data.n)
+                .map(|i| (i as f64 - 3. + seed as f64) / 4.)
+                .collect();
+            let mut explicit_input = vec![0.; data.m];
+            explicit_input[2..].copy_from_slice(&v);
+            let mut expected = vec![0.; data.m];
+            cones.mul_hs(&mut expected, &explicit_input);
+            let mut actual = vec![0.; data.n];
+            solver.backend.scaling.apply(&v, &mut actual).unwrap();
+            for (&a, &b) in actual.iter().zip(&expected[2..]) {
+                assert!((a - b).abs() < 1e-11 * (1. + b.abs()));
+            }
+        }
+        let mut x = vec![0.; data.n];
+        let mut z = vec![0.; data.m];
+        assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+        assert_real_kkt_residual(&data, &mut cones, &rhs, &x, &z);
+        let mut only_x = vec![0.; data.n];
+        let mut only_z = vec![0.; data.m];
+        assert!(solver.solve(Some(&mut only_x), None, &settings));
+        assert!(solver.solve(None, Some(&mut only_z), &settings));
+        assert_eq!(x, only_x);
+        assert_eq!(z, only_z);
+        assert!(solver.solve(None, None, &settings));
+        let mut bad_x = vec![0.; data.n - 1];
+        assert!(!solver.solve(Some(&mut bad_x), None, &settings));
+        let mut bad_z = vec![0.; data.m - 1];
+        assert!(!solver.solve(None, Some(&mut bad_z), &settings));
+        // A shape error on output does not invalidate the factorization.
+        assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+        // Exercise refreshing from a second actual cone scaling (identity initialization).
+        cones.set_identity_scaling();
+        assert!(solver.update(&cones, &settings));
+        assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+        assert_real_kkt_residual(&data, &mut cones, &rhs, &x, &z);
+    }
+
+    #[test]
+    fn trait_invalid_rhs_fails_closed() {
+        let (mut solver, cones, settings, data) = real_scaling_fixture();
+        assert!(solver.update(&cones, &settings));
+        solver.set_rhs(&vec![0.; data.n - 1], &vec![0.; data.m]);
+        assert!(!solver.solve(None, None, &settings));
+        assert!(!solver.update(&cones, &settings));
+    }
+
+    fn original_schur(solver: &BlockKkt) -> Matrix {
+        let mut original = Matrix::zeros(solver.backend.layout.eq, solver.backend.layout.eq);
+        solver
+            .backend
+            .assembler
+            .assemble_blocks_into(&solver.backend.scaling, &mut original)
+            .unwrap();
+        original
+    }
+
+    fn form_for_layout(layout: &Layout) -> BlockPsdEquality {
+        BlockPsdEquality {
+            b_matrix: layout.f.clone(),
+            b: vec![0.; layout.eq],
+            c: vec![0.; layout.n],
+            blocks: layout.sides.clone(),
+            scales: crate::expected_scales(&layout.sides, layout.n).unwrap(),
+            objective_offset: 0.,
+            source_objective_sign: 1,
+        }
+    }
+
+    fn dense_buffer_mut(solver: &mut BlockKkt) -> &mut Option<Matrix> {
+        match &mut solver.backend.schur_storage {
+            SchurStorage::Dense { buffer, .. } => buffer,
+            SchurStorage::Sparse(_) => panic!("expected dense Schur storage"),
+        }
+    }
+
+    fn dense_parts(solver: &BlockKkt) -> (&Option<Matrix>, &Option<SpdFactor>) {
+        match &solver.backend.schur_storage {
+            SchurStorage::Dense { buffer, factor } => (buffer, factor),
+            SchurStorage::Sparse(_) => panic!("expected dense Schur storage"),
+        }
+    }
+
+    #[test]
+    fn owned_schur_storage_recycles_across_scaling_updates_and_matches_borrowed_solves() {
+        let (mut solver, mut cones, settings, data) = real_scaling_fixture();
+        // The production lower-only refresh must never require valid upper
+        // entries, including on the first factorization of its owned buffer.
+        let eq = solver.backend.layout.eq;
+        let buffer = dense_buffer_mut(&mut solver).as_mut().unwrap();
+        for j in 0..eq {
+            for i in 0..j {
+                buffer[(i, j)] = f64::NAN;
+            }
+        }
+        #[cfg(feature = "native-lapack")]
+        let allocation = dense_parts(&solver).0.as_ref().unwrap().as_ptr();
+        for generation in 0_usize..4 {
+            if generation.is_multiple_of(2) {
+                cones.set_identity_scaling();
+            } else {
+                let rt = 2_f64.sqrt();
+                let s = [
+                    0.,
+                    0.,
+                    3. + generation as f64 / 10.,
+                    0.4 * rt,
+                    2.,
+                    -0.2 * rt,
+                    0.3 * rt,
+                    1.5,
+                    1.3,
+                    2.8,
+                ];
+                let z = [
+                    0.,
+                    0.,
+                    1.8,
+                    -0.3 * rt,
+                    2.7,
+                    0.2 * rt,
+                    0.5 * rt,
+                    2.1 + generation as f64 / 10.,
+                    0.7,
+                    1.6,
+                ];
+                assert!(cones.update_scaling(&s, &z));
+            }
+            assert!(solver.update(&cones, &settings));
+            let (buf, fac) = dense_parts(&solver);
+            assert!(buf.is_none(), "original dense Schur must not remain stored");
+            #[cfg(feature = "native-lapack")]
+            assert_eq!(fac.as_ref().unwrap().lower().as_ptr(), allocation);
+            let _ = fac;
+            let original = original_schur(&solver);
+            let borrowed = SpdFactor::from_checked_symmetric(&original).unwrap();
+            let mut ref_scaling = PsdBlockDiagonal::identity(&solver.backend.layout.sides).unwrap();
+            for (idx, block) in solver.backend.scaling.blocks().iter().enumerate() {
+                let mut col_major = Vec::with_capacity(block.nrows() * block.ncols());
+                for j in 0..block.ncols() {
+                    col_major.extend_from_slice(block.col_as_slice(j));
+                }
+                ref_scaling.set_block_column_major(idx, &col_major).unwrap();
+            }
+            let mut ref_backend = BlockKktBackend {
+                layout: Layout::new(&data.a, &data.cones).unwrap(),
+                scaling: ref_scaling,
+                assembler: SparseSchur::new(&form_for_layout(&solver.backend.layout)).unwrap(),
+                schur_storage: SchurStorage::Dense {
+                    buffer: None,
+                    factor: Some(borrowed),
+                },
+                diagonal: vec![0.; solver.backend.layout.n],
+                identity_diag: vec![1.; solver.backend.layout.eq],
+                identity_active: false,
+                threads: 1,
+            };
+            for seed in 0..3 {
+                let rhs: Vec<_> = (0..data.n + data.m)
+                    .map(|i| ((i * 7 + seed * 11) % 19) as f64 / 5. - 1.2)
+                    .collect();
+                let mut reference = vec![0.; rhs.len()];
+                BlockKkt::solve_once(&mut ref_backend, &rhs, &mut reference, &mut solver.work)
+                    .unwrap();
+                solver.set_rhs(&rhs[..data.n], &rhs[data.n..]);
+                let mut x = vec![0.; data.n];
+                let mut z = vec![0.; data.m];
+                assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+                for (&actual, &expected) in x.iter().chain(&z).zip(&reference) {
+                    assert!((actual - expected).abs() < 1e-11 * (1. + expected.abs()));
+                }
+                assert_real_kkt_residual(&data, &mut cones, &rhs, &x, &z);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_owned_schur_assembly_or_factorization_invalidates_and_can_recover() {
+        let (mut solver, mut cones, settings, data) = real_scaling_fixture();
+        let rhs: Vec<_> = (0..data.n + data.m).map(|i| i as f64 / 7. - 0.5).collect();
+        solver.set_rhs(&rhs[..data.n], &rhs[data.n..]);
+        assert!(solver.update(&cones, &settings));
+        for coefficient in [0., f64::MAX] {
+            let mut bad = form_for_layout(&solver.backend.layout);
+            bad.b_matrix.value.fill(coefficient);
+            let original = std::mem::replace(
+                &mut solver.backend.assembler,
+                SparseSchur::new(&bad).unwrap(),
+            );
+            // Zero rows force factor failure. Finite enormous coefficients
+            // instead force assembly's finite-contraction guard to fail.
+            assert!(!solver.update(&cones, &settings));
+            assert!(!solver.factor_ready);
+            let (buf, fac) = dense_parts(&solver);
+            assert!(fac.is_none(), "old factor must not survive failure");
+            assert_eq!(buf.is_some(), coefficient != 0.);
+            assert!(!solver.solve(None, None, &settings));
+            solver.backend.assembler = original;
+            assert!(solver.update(&cones, &settings));
+            let mut x = vec![0.; data.n];
+            let mut z = vec![0.; data.m];
+            assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+            assert_real_kkt_residual(&data, &mut cones, &rhs, &x, &z);
+        }
+        // The same invalidation must happen even before assembly starts.
+        // Fresh nonnegative cones have zero scaling until initialized.
+        let invalid = CompositeCone::new(&data.cones, true);
+        assert!(!solver.update(&invalid, &settings));
+        let (buf, fac) = dense_parts(&solver);
+        assert!(fac.is_none());
+        assert!(buf.is_some());
+        assert!(!solver.solve(None, None, &settings));
+        assert!(solver.update(&cones, &settings));
+        let mut x = vec![0.; data.n];
+        let mut z = vec![0.; data.m];
+        assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+        assert_real_kkt_residual(&data, &mut cones, &rhs, &x, &z);
+    }
+
+    fn install_inexact_factor(solver: &mut BlockKkt, multiplier: f64) {
+        // Production consumes Schur storage. Reconstruct the original matrix
+        // here so this test still perturbs that matrix, never the factor itself.
+        let original = original_schur(solver);
+        let eq = solver.backend.layout.eq;
+        let perturbed = Matrix::from_fn(eq, eq, |i, j| multiplier * original[(i, j)]);
+        solver.backend.schur_storage = SchurStorage::Dense {
+            buffer: None,
+            factor: Some(SpdFactor::from_checked_symmetric(&perturbed).unwrap()),
+        };
+    }
+
+    fn initial_with_residual(solver: &mut BlockKkt) -> (Vec<f64>, f64) {
+        let mut initial = vec![0.; solver.solution.len()];
+        BlockKkt::solve_once(
+            &mut solver.backend,
+            &solver.rhs,
+            &mut initial,
+            &mut solver.work,
+        )
+        .unwrap();
+        let norm = BlockKkt::residual(
+            &mut solver.backend,
+            &solver.rhs,
+            &initial,
+            &mut solver.error,
+            &mut solver.work,
+        )
+        .unwrap();
+        (initial, norm)
+    }
+
+    #[test]
+    fn refinement_corrects_a_deliberately_inexact_factor() {
+        let (mut solver, mut cones, mut settings, data) = real_scaling_fixture();
+        settings.iterative_refinement_enable = true;
+        settings.iterative_refinement_abstol = 1e-13;
+        settings.iterative_refinement_reltol = 1e-13;
+        settings.iterative_refinement_max_iter = 8;
+        settings.iterative_refinement_stop_ratio = 2.;
+        assert!(solver.update(&cones, &settings));
+        // The RHS includes equality forcing, so a perturbed Schur inverse cannot
+        // accidentally solve the exact KKT system on the first application.
+        let rhs: Vec<f64> = (0..data.n + data.m)
+            .map(|i| ((i * 11 % 29) as f64 - 14.) / 3.)
+            .collect();
+        solver.set_rhs(&rhs[..data.n], &rhs[data.n..]);
+        install_inexact_factor(&mut solver, 1.01);
+        let (_, before) = initial_with_residual(&mut solver);
+        assert!(
+            before > 1e-5,
+            "initial factor error must trigger refinement"
+        );
+        let mut x = vec![0.; data.n];
+        let mut z = vec![0.; data.m];
+        assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+        let after = BlockKkt::residual(
+            &mut solver.backend,
+            &solver.rhs,
+            &solver.solution,
+            &mut solver.error,
+            &mut solver.work,
+        )
+        .unwrap();
+        assert!(
+            after < before * 1e-8,
+            "refinement residual {before} -> {after}"
+        );
+        assert!(after < 1e-10);
+        assert_real_kkt_residual(&data, &mut cones, &rhs, &x, &z);
+    }
+
+    #[test]
+    fn refinement_rejects_a_divergent_correction_but_keeps_finite_result() {
+        let (mut solver, cones, mut settings, data) = real_scaling_fixture();
+        settings.iterative_refinement_enable = true;
+        settings.iterative_refinement_abstol = 1e-14;
+        settings.iterative_refinement_reltol = 1e-14;
+        settings.iterative_refinement_max_iter = 4;
+        settings.iterative_refinement_stop_ratio = 2.;
+        assert!(solver.update(&cones, &settings));
+        let rhs: Vec<f64> = (0..data.n + data.m)
+            .map(|i| ((i * 11 % 29) as f64 - 14.) / 3.)
+            .collect();
+        solver.set_rhs(&rhs[..data.n], &rhs[data.n..]);
+        install_inexact_factor(&mut solver, 0.1);
+        let (initial, before) = initial_with_residual(&mut solver);
+        assert!(before > 1e-5);
+        // This factor gives a correction that increases the equality residual
+        // by nine. Check that premise independently before testing acceptance.
+        let correction_rhs = solver.error.clone();
+        let mut trial = vec![0.; initial.len()];
+        BlockKkt::solve_once(
+            &mut solver.backend,
+            &correction_rhs,
+            &mut trial,
+            &mut solver.work,
+        )
+        .unwrap();
+        for (v, &x) in trial.iter_mut().zip(&initial) {
+            *v += x;
+        }
+        let rejected = BlockKkt::residual(
+            &mut solver.backend,
+            &solver.rhs,
+            &trial,
+            &mut solver.error,
+            &mut solver.work,
+        )
+        .unwrap();
+        assert!(rejected > 8. * before);
+        assert!(
+            solver.solve(None, None, &settings),
+            "upstream convention accepts a finite retained result"
+        );
+        assert_eq!(
+            solver.solution, initial,
+            "worse correction must not replace the initial solution"
+        );
+        assert!(solver.solution.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn sparse_schur_solves_chain_coupled_blocks_when_dense_exceeds_guard() {
+        let num_blocks = 20;
+        let eq = num_blocks * 2;
+        let n = num_blocks * 3; // 2x2 PSD blocks (width 3 each)
+        let mut cones = vec![ConeSpec::Zero(eq)];
+        cones.extend(std::iter::repeat_n(ConeSpec::RealPsd(2), num_blocks));
+        let mut e = vec![vec![0.0; n]; eq];
+        for b in 0..num_blocks {
+            // Each block couples row 2b (diag0) and 2b+1 (offdiag + next block's diag1)
+            e[2 * b][3 * b] = 1.0;
+            e[2 * b + 1][3 * b + 1] = 1.2;
+            let next_b = (b + 1) % num_blocks;
+            e[2 * b + 1][3 * next_b + 2] = -0.7;
+        }
+        let d = vec![1.0; n];
+        let a = selector(&e, &d);
+        let b_vec = vec![0.0; eq + n];
+        let settings = IpmSettings::default();
+        let data = ProblemData::new(&vec![0.1; n], &a, &b_vec, &cones, &settings);
+        let mut comp = CompositeCone::new(&cones, true);
+        comp.set_identity_scaling();
+
+        let dense_bytes = crate::schur::required_bytes(eq).unwrap();
+        // Force sparse path by setting guard below dense_bytes (but enough for sparse).
+        let sparse_guard = dense_bytes / 2;
+        let backend_sparse = BlockKktBackend::new_with_options(&data, sparse_guard, 1).unwrap();
+        assert!(matches!(
+            backend_sparse.schur_storage,
+            SchurStorage::Sparse(_)
+        ));
+        let mut sparse_solver = BlockKkt::new(backend_sparse).unwrap();
+
+        let backend_dense = BlockKktBackend::new_with_options(&data, MAX_SCHUR_BYTES, 1).unwrap();
+        assert!(matches!(
+            backend_dense.schur_storage,
+            SchurStorage::Dense { .. }
+        ));
+        let mut dense_solver = BlockKkt::new(backend_dense).unwrap();
+
+        assert!(sparse_solver.update(&comp, &settings));
+        assert!(dense_solver.update(&comp, &settings));
+        assert!(dense_solver.backend.identity_active);
+
+        let rhs: Vec<f64> = (0..n + eq + n)
+            .map(|i| ((i * 13 % 23) as f64 - 11.0) / 7.0)
+            .collect();
+        sparse_solver.set_rhs(&rhs[..n], &rhs[n..]);
+        dense_solver.set_rhs(&rhs[..n], &rhs[n..]);
+        let (mut xs, mut zs) = (vec![0.0; n], vec![0.0; eq + n]);
+        let (mut xd, mut zd) = (vec![0.0; n], vec![0.0; eq + n]);
+        assert!(sparse_solver.solve(Some(&mut xs), Some(&mut zs), &settings));
+        assert!(dense_solver.solve(Some(&mut xd), Some(&mut zd), &settings));
+        for (&a, &b) in xs.iter().chain(&zs).zip(xd.iter().chain(&zd)) {
+            assert!((a - b).abs() < 1e-11 * (1.0 + b.abs()));
+        }
+        assert_real_kkt_residual(&data, &mut comp, &rhs, &xs, &zs);
+
+        // Transition from identity scaling to non-identity NT scaling and verify dense factor takes over.
+        let mut s_vec = vec![0.0; eq + n];
+        let mut z_vec = vec![0.0; eq + n];
+        for b in 0..num_blocks {
+            let off = eq + 3 * b;
+            s_vec[off] = 1.5 + 0.05 * b as f64;
+            s_vec[off + 1] = 0.2;
+            s_vec[off + 2] = 2.0 + 0.03 * b as f64;
+            z_vec[off] = 0.8 + 0.02 * b as f64;
+            z_vec[off + 1] = -0.15;
+            z_vec[off + 2] = 1.3 + 0.04 * b as f64;
+        }
+        assert!(comp.update_scaling(&s_vec, &z_vec));
+        assert!(sparse_solver.update(&comp, &settings));
+        assert!(dense_solver.update(&comp, &settings));
+        assert!(!dense_solver.backend.identity_active);
+        sparse_solver.set_rhs(&rhs[..n], &rhs[n..]);
+        dense_solver.set_rhs(&rhs[..n], &rhs[n..]);
+        assert!(sparse_solver.solve(Some(&mut xs), Some(&mut zs), &settings));
+        assert!(dense_solver.solve(Some(&mut xd), Some(&mut zd), &settings));
+        for (&a, &b) in xs.iter().chain(&zs).zip(xd.iter().chain(&zd)) {
+            assert!((a - b).abs() < 1e-11 * (1.0 + b.abs()));
+        }
+        assert_real_kkt_residual(&data, &mut comp, &rhs, &xd, &zd);
+    }
+}

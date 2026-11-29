@@ -1,0 +1,127 @@
+ytm1994:
+  type: article
+  title: "An O(sqrt(n)L)-iteration homogeneous and self-dual linear programming algorithm"
+  author:
+    - Yinyu Ye
+    - Michael J. Todd
+    - Shinji Mizuno
+  date: 1994
+  parent:
+    type: periodical
+    title: "Mathematics of Operations Research"
+    volume: 19
+    issue: 1
+  page-range: 53-67
+
+nt1997:
+  type: article
+  title: "Self-scaled barriers and interior-point methods for convex programming"
+  author:
+    - Yurii E. Nesterov
+    - Michael J. Todd
+  date: 1997
+  parent:
+    type: periodical
+    title: "Mathematics of Operations Research"
+    volume: 22
+    issue: 1
+  page-range: 1-42
+
+gondzio1996:
+  type: article
+  title: "Multiple centrality corrections in a primal-dual method for linear programming"
+  author:
+    - Jacek Gondzio
+  date: 1996
+  parent:
+    type: periodical
+    title: "Computational Optimization and Applications"
+    volume: 6
+    issue: 2
+  page-range: 137-156
+
+pna2010:
+  type: article
+  title: "Convergent relaxations of polynomial optimization problems with noncommuting variables"
+  author:
+    - Stefano Pironio
+    - Miguel Navascués
+    - Antonio Acín
+  date: 2010
+  parent:
+    type: periodical
+    title: "SIAM Journal on Optimization"
+    volume: 20
+    issue: 5
+  page-range: 2157-2180
+
+wang2021tssos:
+  type: article
+  title: "TSSOS: A moment-SOS hierarchy that exploits term sparsity"
+  author:
+    - Jie Wang
+    - Victor Magron
+    - Jean-Bernard Lasserre
+  date: 2021
+  parent:
+    type: periodical
+    title: "SIAM Journal on Optimization"
+    volume: 31
+    issue: 1
+  page-range: 30-58
+
+colmat2026:
+  type: misc
+  title: "colmat: dense and sparse linear algebra in Rust for scientific and HPC work"
+  author:
+    - tensor4all contributors
+  date: 2026
+  url: https://github.com/tensor4all/colmat-rs
+
+faer2024:
+  type: article
+  title: "faer: A linear algebra library in Rust"
+  author:
+    - Sarah Quiñones
+  date: 2024
+  parent:
+    type: periodical
+    title: "Journal of Open Source Software"
+  serial-number:
+    doi: 10.21105/joss.06099
+
+mosek2026:
+  type: misc
+  title: "MOSEK Optimization Suite 11.2"
+  author:
+    - MOSEK ApS
+  date: 2026
+  url: https://docs.mosek.com/latest/intro/overview.html
+
+fujisawa1997:
+  type: article
+  title: "Exploiting sparsity in primal-dual interior-point methods for semidefinite programming"
+  author:
+    - Katsuki Fujisawa
+    - Masakazu Kojima
+    - Kazuhide Nakata
+  date: 1997
+  parent:
+    type: periodical
+    title: "Mathematical Programming"
+    volume: 79
+  page-range: 235-253
+
+walker2011anderson:
+  type: article
+  title: "Anderson acceleration for fixed-point iterations"
+  author:
+    - Homer F. Walker
+    - Peng Ni
+  date: 2011
+  parent:
+    type: periodical
+    title: "SIAM Journal on Numerical Analysis"
+    volume: 49
+    issue: 4
+  page-range: 1715-1735

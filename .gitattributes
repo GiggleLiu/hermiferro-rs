@@ -1,0 +1,2 @@
+# Preserve upstream notice/source bytes, including their original whitespace.
+third-party-licenses/** -text -whitespace

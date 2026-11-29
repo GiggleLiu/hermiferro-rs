@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "format": "nctssos-conic-v1",
+  "source": {
+    "revision": "analytic-v1",
+    "case_id": "trace-2x2",
+    "family": "analytic",
+    "n": 2,
+    "mode": "standalone",
+    "formulation": "sos"
+  },
+  "source_objective_sign": 1,
+  "objective_offset": 0.0,
+  "blocks": [2],
+  "zero_rows": 1,
+  "A": {
+    "shape": [4, 3],
+    "row": [0, 1, 2, 3],
+    "col": [1, 0, 1, 2],
+    "value": [1.0, -1.0, -1.4142135623730951, -1.0]
+  },
+  "b": [1.0, 0.0, 0.0, 0.0],
+  "c": [1.0, 0.0, 1.0]
+}

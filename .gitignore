@@ -1,0 +1,11 @@
+target/
+/.tmp/
+/docs/build/
+/_site/
+.DS_Store
+.venv/
+.env
+mosek.lic
+__pycache__/
+.ruff_cache/
+/julia/**/Manifest.toml
