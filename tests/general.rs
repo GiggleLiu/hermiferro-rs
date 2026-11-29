@@ -379,8 +379,8 @@ fn nctssos_original_data_regressions() {
         let result = solve(&p, &GeneralSettings::default()).unwrap();
         assert_eq!(
             result.status, "solved",
-            "target={expected_objective}, upstream={}, errors={:?}",
-            result.upstream_status, result.internal_errors
+            "target={expected_objective}, upstream={}, diag={:?}, errors={:?}",
+            result.upstream_status, result.diagnostics, result.internal_errors
         );
         assert_eq!(result.requested_tolerance, 1e-9);
         assert_eq!(result.optimizer_tolerance, 0.1 * result.requested_tolerance);

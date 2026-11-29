@@ -376,10 +376,12 @@ impl RealPsdCone {
         }
         let d = &mut *self.data;
         svec_to_mat(n, &mut d.w1, x);
+        // Evaluate H(X) = R (R^T X R) R^T using the half-log-condition factor R.
+        let r = MatRef::from_column_major_slice(&d.r, n, n);
         matmul(
             MatMut::from_column_major_slice_mut(&mut d.w2, n, n),
             Accum::Replace,
-            MatRef::from_column_major_slice(&d.g, n, n),
+            r.transpose(),
             MatRef::from_column_major_slice(&d.w1, n, n),
             1.0,
             Par::Seq,
@@ -388,11 +390,34 @@ impl RealPsdCone {
             MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
             Accum::Replace,
             MatRef::from_column_major_slice(&d.w2, n, n),
-            MatRef::from_column_major_slice(&d.g, n, n),
+            r,
             1.0,
             Par::Seq,
         );
-        mat_to_svec(n, y, &d.w3);
+        for j in 0..n {
+            for i in 0..j {
+                let sym = 0.5 * (d.w3[i + j * n] + d.w3[j + i * n]);
+                d.w3[i + j * n] = sym;
+                d.w3[j + i * n] = sym;
+            }
+        }
+        matmul(
+            MatMut::from_column_major_slice_mut(&mut d.w2, n, n),
+            Accum::Replace,
+            r,
+            MatRef::from_column_major_slice(&d.w3, n, n),
+            1.0,
+            Par::Seq,
+        );
+        matmul(
+            MatMut::from_column_major_slice_mut(&mut d.w1, n, n),
+            Accum::Replace,
+            MatRef::from_column_major_slice(&d.w2, n, n),
+            r.transpose(),
+            1.0,
+            Par::Seq,
+        );
+        mat_to_svec(n, y, &d.w1);
     }
 
     /// Exact nonnegative quadratic form `<z, H z> = ||R^T Z R||_F^2`.
