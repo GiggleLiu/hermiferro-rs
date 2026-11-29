@@ -583,6 +583,7 @@ impl SolveRun<'_> {
                 let mut generic_cfg = cfg;
                 if real_psd_retry {
                     generic_cfg.max_centrality_correctors = 1;
+                    generic_cfg.min_terminate_step_length = 1e-6;
                 }
                 IpmSolver::new(&p.c, &reduction.a, &reduction.b, cones, generic_cfg)
             }
