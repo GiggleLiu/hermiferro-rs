@@ -579,7 +579,13 @@ impl SolveRun<'_> {
                     },
                 )
             }
-            KktBackend::Generic => IpmSolver::new(&p.c, &reduction.a, &reduction.b, cones, cfg),
+            KktBackend::Generic => {
+                let mut generic_cfg = cfg;
+                if real_psd_retry {
+                    generic_cfg.max_centrality_correctors = 1;
+                }
+                IpmSolver::new(&p.c, &reduction.a, &reduction.b, cones, generic_cfg)
+            }
         };
         let setup_seconds = setup_started.elapsed().as_secs_f64();
         let mut solver = solver.map_err(|e| {
