@@ -402,7 +402,12 @@ impl SolveRun<'_> {
                 ));
                 return Ok(out);
             }
-            Ok(out) => format!("{} (upstream {})", out.status, out.upstream_status),
+            Ok(out) => format!(
+                "{} (upstream {}){}",
+                out.status,
+                out.upstream_status,
+                candidate_errors_description(&out)
+            ),
             Err(error) => error.to_string(),
         };
         first.diagnostics.push(format!(
@@ -582,8 +587,14 @@ impl SolveRun<'_> {
             KktBackend::Generic => {
                 let mut generic_cfg = cfg;
                 if real_psd_retry {
+                    let ir_tol = (1e-3 * optimizer_tolerance).max(1e-15);
                     generic_cfg.max_centrality_correctors = 1;
                     generic_cfg.min_terminate_step_length = 1e-6;
+                    generic_cfg.candidate_check_tol = Some(self.requested_tolerance);
+                    generic_cfg.iterative_refinement_abstol =
+                        generic_cfg.iterative_refinement_abstol.min(ir_tol);
+                    generic_cfg.iterative_refinement_reltol =
+                        generic_cfg.iterative_refinement_reltol.min(ir_tol);
                 }
                 IpmSolver::new(&p.c, &reduction.a, &reduction.b, cones, generic_cfg)
             }
