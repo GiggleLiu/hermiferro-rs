@@ -7,7 +7,7 @@ pub(crate) mod real_psd;
 pub(crate) mod soc;
 
 pub(crate) use hermitian_psd::{HermitianEigenChecker, HermitianPsdCone};
-#[cfg(feature = "native-lapack")]
+#[cfg(all(feature = "native-lapack", feature = "experimental-projection"))]
 pub(crate) use native_eigen::NativeHermitianEigenWorkspace;
 pub use real_psd::RealPsdCone;
 pub(crate) use real_psd::triangular_number;

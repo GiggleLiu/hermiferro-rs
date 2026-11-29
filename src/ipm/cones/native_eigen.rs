@@ -85,7 +85,6 @@ impl NativeHermitianEigenWorkspace {
 
     /// Return ascending eigenvalues and column-major eigenvectors of the
     /// Hermitian matrix specified by the lower triangle of `matrix`.
-    #[cfg(feature = "experimental-projection")]
     pub(crate) fn eigenvectors(
         &mut self,
         n: usize,

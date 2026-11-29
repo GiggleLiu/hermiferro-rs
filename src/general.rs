@@ -593,19 +593,13 @@ impl SolveRun<'_> {
             self.optimizer_seconds += setup_seconds;
             return Ok(self.empty_solution(reduction, optimizer_tolerance));
         }
-        let (checked_candidate, first_rejection) =
-            if self.native_schur_requested || backend == KktBackend::RealSchur {
-                self.solve_checked(
-                    &mut solver,
-                    reduction,
-                    optimizer_tolerance,
-                    backend == KktBackend::HermitianSchur,
-                    backend == KktBackend::RealSchur,
-                )
-            } else {
-                solver.solve();
-                (None, None)
-            };
+        let (checked_candidate, first_rejection) = self.solve_checked(
+            &mut solver,
+            reduction,
+            optimizer_tolerance,
+            backend == KktBackend::HermitianSchur,
+            !self.native_schur_requested,
+        );
         let raw = &solver.solution;
         self.iterations += raw.iterations;
         self.optimizer_seconds += setup_seconds + raw.solve_time;
