@@ -5,10 +5,15 @@
 //! with explicit diagonal zeros on the primal block so static quasidefinite
 //! regularization can be applied before refactoring and restored before
 //! iterative refinement.
+use colmat::linalg::solvers::{Lblt, SolveCore};
+use colmat::{Conj, Mat, MatMut, Par, Side};
+
 use super::cones::{CompositeCone, ConeBlock};
 use super::csc::CscMatrix;
 use super::qdldl::QdldlFactorization;
 use super::solver::{IpmSettings, KktSolver, LinearSolverInfo};
+
+const DENSE_LBLT_FALLBACK_MAX_DIM: usize = 512;
 
 pub(crate) struct DirectLdlKktSolver {
     m: usize,
@@ -23,6 +28,7 @@ pub(crate) struct DirectLdlKktSolver {
     hs_blocks: Vec<f64>,
     kkt: CscMatrix,
     qdldl: QdldlFactorization,
+    dense_lblt: Option<Lblt<f64>>,
     affine_slack_recovery: bool,
 }
 
@@ -62,11 +68,29 @@ impl DirectLdlKktSolver {
             hs_blocks: vec![0.0; hs_len],
             kkt,
             qdldl,
+            dense_lblt: None,
             affine_slack_recovery: false,
         })
     }
 
+    fn build_dense_lblt(&self) -> Lblt<f64> {
+        let dim = self.n + self.m;
+        let mut dense = Mat::<f64>::zeros(dim, dim);
+        for col in 0..dim {
+            let start = self.kkt.colptr[col];
+            let end = self.kkt.colptr[col + 1];
+            for idx in start..end {
+                let row = self.kkt.rowval[idx];
+                let val = self.kkt.nzval[idx];
+                dense[(row, col)] = val;
+                dense[(col, row)] = val;
+            }
+        }
+        dense.as_ref().lblt(Side::Lower, Par::Seq)
+    }
+
     fn regularize_and_refactor(&mut self, settings: &IpmSettings) -> bool {
+        self.dense_lblt = None;
         if settings.static_regularization_enable {
             let mut max_diag = 0.0_f64;
             for (dst, &idx) in self.work1.iter_mut().zip(&self.diag_full) {
@@ -93,6 +117,12 @@ impl DirectLdlKktSolver {
                 self.kkt.nzval[idx] = val;
             }
         }
+
+        let dim = self.n + self.m;
+        if (!ok || self.qdldl.regularize_count() > 0) && dim <= DENSE_LBLT_FALLBACK_MAX_DIM {
+            self.dense_lblt = Some(self.build_dense_lblt());
+            return true;
+        }
         ok
     }
 
@@ -110,7 +140,7 @@ impl DirectLdlKktSolver {
             }
             let last_norm = norm_e;
             self.work2.copy_from_slice(&self.work1);
-            self.qdldl.solve(&mut self.work2);
+            solve_factor(&mut self.qdldl, self.dense_lblt.as_ref(), &mut self.work2);
             for (cand, &xi) in self.work2.iter_mut().zip(&self.x) {
                 *cand += xi;
             }
@@ -156,7 +186,7 @@ impl KktSolver for DirectLdlKktSolver {
         settings: &IpmSettings,
     ) -> bool {
         self.x.copy_from_slice(&self.b);
-        self.qdldl.solve(&mut self.x);
+        solve_factor(&mut self.qdldl, self.dense_lblt.as_ref(), &mut self.x);
 
         let ok = if settings.iterative_refinement_enable {
             self.iterative_refinement(settings)
@@ -183,6 +213,19 @@ impl KktSolver for DirectLdlKktSolver {
 
     fn use_affine_slack_recovery(&self) -> bool {
         self.affine_slack_recovery
+    }
+}
+
+fn solve_factor(qdldl: &mut QdldlFactorization, dense_lblt: Option<&Lblt<f64>>, rhs: &mut [f64]) {
+    if let Some(lblt) = dense_lblt {
+        let dim = rhs.len();
+        lblt.solve_in_place_with_conj(
+            Conj::No,
+            MatMut::from_column_major_slice_mut(rhs, dim, 1),
+            Par::Seq,
+        );
+    } else {
+        qdldl.solve(rhs);
     }
 }
 
