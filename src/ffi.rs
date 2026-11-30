@@ -47,12 +47,6 @@ pub extern "C" fn hermiferro_supports_hermitian_psd() -> u32 {
     1
 }
 
-/// Whether this library includes the experimental Hermitian projection engine.
-#[unsafe(no_mangle)]
-pub extern "C" fn hermiferro_supports_projection() -> u32 {
-    u32::from(cfg!(feature = "experimental-projection"))
-}
-
 /// Whether this library provides the additive binary-array C ABI entry points
 /// (`hermiferro_solve_binary`, `hermiferro_solve_binary_v2`, and `hermiferro_binary_result_free`).
 #[unsafe(no_mangle)]

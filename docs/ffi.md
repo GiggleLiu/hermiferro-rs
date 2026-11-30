@@ -1,14 +1,13 @@
 # Optional C ABI (version 1 + Binary ABI v2)
 
 Build the shared library with `cargo build --release --locked -j1 --features ffi`.
-Add `native-lapack` to the feature list for the documented system LAPACK backend, and `experimental-projection` for the Hermitian projection engine. The library is `libhermiferro.dylib` on macOS, `libhermiferro.so` on Linux, and `hermiferro.dll` on Windows. The numerical native backend's target restrictions still apply. No additional dependencies are introduced by `ffi`.
+Add `native-lapack` to the feature list for the documented system LAPACK backend. The library is `libhermiferro.dylib` on macOS, `libhermiferro.so` on Linux, and `hermiferro.dll` on Windows. The numerical native backend's target restrictions still apply. No additional dependencies are introduced by `ffi`.
 
 ```c
 #include <stddef.h>
 #include <stdint.h>
 uint32_t hermiferro_abi_version(void);             /* returns 1 */
 uint32_t hermiferro_supports_hermitian_psd(void);  /* returns 1 */
-uint32_t hermiferro_supports_projection(void);     /* returns 1 if experimental-projection enabled */
 uint32_t hermiferro_supports_binary_abi(void);     /* returns 1 */
 uint32_t hermiferro_supports_soc(void);            /* returns 1 */
 char *hermiferro_solve_json(const unsigned char *problem, size_t problem_len,
@@ -31,7 +30,7 @@ Problem JSON follows [the canonical input format](input-format.md). The engines 
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `engine` | `"ipm"` | Explicit engine: `"ipm"`, or `"projection"` (with `experimental-projection`) |
+| `engine` | `"ipm"` | Explicit engine (`"ipm"`) |
 | `tolerance` | `1e-9` | Original-data residual tolerance, strictly between 0 and 1 |
 | `seconds` | `30` | Positive time limit, checked between iterations |
 | `max_iterations` | `200` | Positive solver iteration limit |
@@ -49,9 +48,7 @@ Parser, validation, numerical, and caught Rust panic errors return:
 {"status":"error","error":"diagnostic message"}
 ```
 
-The default native HSD-IPM engine (`{"engine":"ipm"}`) is built into every `ffi` build. Its [general result contract](api.md#general-engine-ipm) distinguishes points, checked infeasibility certificates, and unavailable results. Inspect `solution_kind` before reading vectors or objective fields. Engine (`"hermiferro-ipm"`) and inner status are retained; no automatic engine substitution occurs.
-
-Build with `ffi,experimental-projection` and use `{"engine":"projection","max_iterations":2048}` for the experimental Hermitian Gram solver. Columns missing from the cone selector represent free variables. Their values appear in `x`. Only actual constraint rows contribute entries to `s` and `z`. Equality rows may share variables. Projection removes consistent redundant equalities, rejects contradictory dependencies, and reports the total in `equality_rows_removed`. The returned dual uses the original equality row order. `hermiferro_supports_projection()` returns 1 when compiled in and 0 otherwise. Projection returns a checked point on success and uses `solution_kind="none"` when a limit is reached. It supplies no infeasibility certificates.
+The default native HSD-IPM engine (`{"engine":"ipm"}`) is built into every `ffi` build. Its [general result contract](api.md#general-engine-ipm) distinguishes points, checked infeasibility certificates, and unavailable results. Inspect `solution_kind` before reading vectors or objective fields. Engine (`"hermiferro-ipm"`) and inner status are retained.
 
 The boundary catches unwinding Rust panics; it cannot catch undefined behavior, process aborts, allocation failure aborts, or native-library faults. Diagnostics and internal solver success do not replace independent application checks.
 
@@ -59,13 +56,11 @@ Rust callers with the feature enabled may use `hermiferro::ffi::solve_json(probl
 
 ## Shared-library validation
 
-`make check-all` checks default, `native-lapack`, `ffi`, `ffi,native-lapack`, and `ffi,experimental-projection,native-lapack`. FFI tests run only when `ffi` is enabled.
-
 The host smoke test loads the release shared library with Python's `ctypes`, resolves its public symbols, checks ABI version 1, Binary ABI v2, Hermitian PSD, and SOC capability probes, and solves the packaged analytic fixture on `ipm` (both `block_schur: true` and `block_schur: false`). It checks original-coordinate primal and dual residuals, both PSD cones, complementarity, and the known optimum.
 
 ```sh
 make ffi-smoke FEATURES=ffi
-make ffi-smoke FEATURES=ffi,experimental-projection,native-lapack
+make ffi-smoke FEATURES=ffi,native-lapack
 ```
 
 For an already built library:
@@ -75,11 +70,3 @@ python3 tools/test_ffi_library.py --library target/release/libhermiferro.dylib -
 ```
 
 Use `.so` on Linux and `.dll` on Windows. Native smoke tests require the documented platform library.
-
-## Julia wrapper validation
-
-```sh
-make ffi-smoke FEATURES=ffi
-make ffi-smoke FEATURES=ffi,native-lapack
-make ffi-smoke FEATURES=ffi,experimental-projection,native-lapack
-```

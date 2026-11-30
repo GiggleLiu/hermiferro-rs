@@ -1,115 +1,87 @@
 # hermiferro-rs
 
-hermiferro solves real symmetric, complex Hermitian, and second-order cone semidefinite relaxations in pure Rust.
-NCTSSoS calls the solver through its `NCTSSoS.Hermiferro` submodule backed by prebuilt GitHub Release binaries.
-The Rust crate, CLI, and C ABI library all use the name `hermiferro`. Build from source with Rust 1.98 or newer.
+A pure-Rust homogeneous self-dual interior-point solver for real symmetric, complex Hermitian, and second-order cone semidefinite programs.
+Available as a Rust library (`hermiferro`), standalone CLI, and C ABI shared library (`libhermiferro`).
 
-| Engine | Models | Cargo feature |
-|---|---|---|
-| `ipm` (default) | Native homogeneous self-dual interior-point solver for arbitrary real PSD, complex Hermitian PSD, nonnegative, and second-order cone affine SDPs, with default block-Schur KKT, Gondzio centrality correction, and checked Farkas certificates. | Default build |
-| `projection` | Native Hermitian Gram SDPs, including dependent moment equalities and free variables. Returns checked primal and dual points. | `experimental-projection` |
+## Key features
 
-## Native IPM with `colmat 0.34.0`
+- **Native complex Hermitian PSD cone (no realification):** Solves `n x n` Hermitian blocks directly in Nesterov-Todd scaling and Schur assembly instead of embedding them as `2n x 2n` real symmetric matrices (which inflates matrix storage 4x and dense factorization work up to 8x in real-only solvers).
+- **Matrix-free block-Schur KKT with factored NT congruence:** Avoids forming explicit `O(n^4)` Kronecker scaling blocks inside the KKT matrix, evaluating `R (R^H X R) R^H` directly with automatic sparse/dense Cholesky selection and automatic fallback to compensated sparse QDLDL + Bunch-Kaufman `LBL^T` on general affine SDPs.
+- **Unified symmetric-cone HSD-IPM with checked certificates:** One solver handles real PSD, complex Hermitian PSD, nonnegative, and second-order cones (SOC) with Gondzio centrality correction. Every returned point and Farkas infeasibility certificate is verified against the unscaled original problem data before reporting `solved`.
+- **Pure Rust, ~2 MiB footprint, zero mandatory system BLAS:** Builds out of the box on pure-Rust `colmat` with zero git dependencies. Optional `--features native-lapack` links macOS Accelerate or Linux LP64 OpenBLAS for faster large-block factorizations and eigensolves.
 
-Default builds ship the unified `ipm` engine (`src/ipm/`), backed directly by `colmat 0.34.0` (~2.1 MiB release shared library, 75 crates in `Cargo.lock`, zero git dependencies).
-The solver defaults to `block_schur = true` and `max_iterations = 200`, handles real PSD, native complex Hermitian PSD, nonnegative, and native second-order cones without requiring a feasible starting point, and validates every returned point and infeasibility certificate against the full original problem.
+## Benchmarks
 
-```sh
-# Pure-Rust colmat backend (~2.1 MiB dylib, no system BLAS required)
-cargo build --release --locked -j1 --features ffi
-./target/release/hermiferro solve examples/fixtures/trace-2x2.json
-```
+Single-threaded paired comparison against MOSEK 11.2.8 on Apple M2 (`aarch64-apple-darwin`, 3-round medians, matched tolerances, objective agreement `2.5e-13` to `3.2e-8`; full data in [docs/data/benchmarks.json](docs/data/benchmarks.json)):
 
-A build with default features or `--features ffi` needs no system BLAS. Add `native-lapack` to select system LP64 LAPACK (`dpotrf`, `cblas_dtrsv`, `dpotrs`, and `zheevd_`) for block-Schur Cholesky, triangular solves, and Hermitian cone eigenvalues. See [native requirements and ABI](docs/native-lapack.md).
+| Workload | Regime | Blocks / Equalities | hermiferro | MOSEK 11.2.8 | Speedup |
+|---|---|---|---:|---:|---:|
+| `dense4` (Hubbard) | Dense Hermitian | 1x137, 2,517 eq | 1.560 s | 11.114 s | **7.13x** |
+| `sparse4` (Hubbard) | Term-sparse Hermitian | 487 (1..9), 884 eq | 0.249 s | 1.377 s | **5.54x** |
+| `flux5` (Hubbard) | Term-sparse Hermitian | 1,007 blocks, 2,914 eq | 1.839 s | 7.021 s | **3.82x** |
+| `flux3` (Hubbard) | Dense Hermitian | 1 block, order 1 | 1.32 ms | 3.60 ms | **2.73x** |
+| `pauli-xyz8-ts` | Term-sparse Hermitian | 42 (10..13), 142 eq | 0.048 s | 0.088 s | **1.84x** |
+| `pauli-8-ts` | Term-sparse real | 54 (8..11), 81 eq | 0.019 s | 0.032 s | **1.66x** |
+| `pauli-chiral-24` | Dense Hermitian | 1x49, 1,177 eq | 0.090 s | 0.127 s | **1.41x** |
+| `pauli-12-full` | Dense real | 1x145, 4,080 eq | 2.780 s | 3.499 s | **1.26x** |
+| `pauli-xyz8-full` | Dense Hermitian | 1x97, 2,977 eq | 1.477 s | 1.779 s | **1.21x** |
+| `pauli-8-full` | Dense real | 1x97, 1,536 eq | 0.300 s | 0.344 s | **1.15x** |
 
-Native complex input marks block indices with `hermitian_blocks`, and native second-order cone input marks block indices with `soc_blocks`; see the [coordinate convention](docs/input-format.md). The Julia binding detects native Hermitian, Binary ABI v2, and SOC support in the loaded library automatically. Decompose term sparsity upstream (`chordal_decomposition` is rejected by `ipm`).
+## Quick start
 
-## Experimental Hermitian projection
+Requires Rust 1.98 or newer.
 
-```sh
-cargo build --release --locked -j1 --features ffi,experimental-projection
-./target/release/hermiferro solve tests/fixtures/hermitian-pauli-two-sites.json \
-  --engine projection --max-iterations 2048
-```
-
-Projection accepts Hermitian Gram blocks with zero cone offsets and separate free variables. Each cone row must select a distinct variable with a negative coefficient. NCTSSoS can pass complex moments outside its Gram blocks with `build_jump_model(moment; formulation=:psd_blocks, representation=:complex, orphan_policy=:free_variables)`. Equality rows may overlap. When rows are dependent, projection selects an independent basis and checks the remaining right-hand sides. Returned points and multipliers are checked on the original model. Use `--engine ipm` for infeasibility certificates or second-order cones. Add `native-lapack` to use the system eigensolver.
-
-## Build and try
-
-Rust 1.98.0 is the tested toolchain. From the repository root:
+### Rust library
 
 ```sh
-cargo build --release --locked -j1
-cargo run --locked -j1 --example solve_trace
-./target/release/hermiferro --help
-./target/release/hermiferro solve examples/fixtures/trace-2x2.json
-./target/release/hermiferro solve tests/fixtures/hermitian-pauli-two-sites.json
+cargo add hermiferro
 ```
 
-The trace fixture minimizes `X11 + X22` subject to `X12 = 1` and `X` positive semidefinite. Its optimal objective is 2. The library example parses the same packaged JSON and checks the returned status.
+```rust
+use hermiferro::CanonicalProblem;
+use hermiferro::general::{GeneralSettings, solve};
 
-Install the CLI locally with:
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let problem = CanonicalProblem::from_json(include_str!("examples/fixtures/trace-2x2.json"))?;
+    let solution = solve(&problem, &GeneralSettings::default())?;
+    assert_eq!(solution.status, "solved");
+    println!("objective: {:.9}", solution.primal_objective.unwrap());
+    Ok(())
+}
+```
+
+Or run the packaged example from a clone:
 
 ```sh
-cargo install --path . --locked
-hermiferro --version
+cargo run --release --example solve_trace
 ```
 
-Cargo needs the pinned dependencies in its cache or access to the crate registry.
-`--locked` preserves the supplied dependency versions; it does not make the build offline.
-
-## Optional native build
+### CLI
 
 ```sh
-cargo build --release --locked -j1 --features native-lapack
-VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-  ./target/release/hermiferro solve examples/fixtures/trace-2x2.json
+cargo install hermiferro --locked
+hermiferro solve examples/fixtures/trace-2x2.json
 ```
 
-On 64-bit macOS this links Accelerate. On 64-bit GNU/Linux it requires LP64 OpenBLAS with development linker files. ILP64 libraries and other native targets are unsupported. The portable default needs neither library. See [native requirements and ABI](docs/native-lapack.md).
-
-## Julia and NCTSSoS
-
-Build the shared library and CLI for Julia with:
+### C ABI and optional native LAPACK
 
 ```sh
-cargo build --release --locked -j1 --features ffi,experimental-projection,native-lapack
+# Portable pure-Rust shared library (~2 MiB, no system BLAS needed)
+cargo build --release --locked --features ffi
+
+# Optional system LAPACK (Accelerate on macOS, LP64 OpenBLAS on Linux)
+cargo build --release --locked --features ffi,native-lapack
 ```
 
-[NCTSSoS.jl](https://github.com/QuantumSOS/NCTSSoS.jl) embeds the `NCTSSoS.Hermiferro` MathOptInterface submodule with a `lazy = true` `Artifacts.toml` pointing to `hermiferro` GitHub Releases, so users simply pass `SolverConfig(optimizer=NCTSSoS.Hermiferro.SOSOptimizer, ...)` without installing a Rust toolchain.
-`NCTSSoS.Hermiferro.SOSOptimizer` selects `engine="ipm"`, `block_schur=true`, `tolerance=5e-11`, and `max_iterations=200`. `NCTSSoS.Hermiferro.Optimizer` also defaults to `engine="ipm"` with `block_schur=true`, supports `MOI.NumberOfThreads` and `MOI.Silent`, lowers `MOI.SecondOrderCone` and `MOI.HermitianPositiveSemidefiniteConeTriangle` directly in one pass over Binary C ABI v2 without an intermediate `MOI.Utilities.Model` copy, and accepts `ENV["HERMIFERRO_LIBRARY"]` for local Rust development. The [C ABI](docs/ffi.md) also supports Swift, C, and Python.
+Prebuilt stripped CLI and C ABI binaries (`libhermiferro.dylib`, `libhermiferro.so`, `hermiferro.dll`) are attached to [GitHub Releases](https://github.com/GiggleLiu/hermiferro-rs/releases).
 
-## Interface and scope
+## Documentation and license
 
-```sh
-hermiferro inspect INPUT.json
-hermiferro export INPUT.json
-hermiferro solve INPUT.json --tolerance 1e-9 --seconds 30 \
-  --max-iterations 200 --block-schur true --verbose false
-```
+- [Library API](docs/api.md)
+- [Canonical input format and cone coordinates](docs/input-format.md)
+- [C ABI reference](docs/ffi.md)
+- [Optional native LAPACK requirements](docs/native-lapack.md)
+- [Release and distribution](docs/release.md)
+- [Changelog](CHANGELOG.md)
 
-`inspect` and `export` validate the block-PSD conversion. `solve` returns primal, slack, and dual vectors in original canonical coordinates, plus residuals and engine identity. See the [input format](docs/input-format.md) and [library API](docs/api.md).
-
-The default `ipm` engine accepts general affine real PSD, complex Hermitian PSD, nonnegative, and second-order cone maps, free variables, and equalities. Eligible Gram models use the unified `StructuredKkt` block-Schur KKT solver with factored NT congruence `R (R^H X R) R^H`, Gondzio centrality correction, and automatic sparse `colmat::sparse` LLT or dense Cholesky, without forming explicit Kronecker scaling matrices. Non-Gram models use compensated sparse QDLDL automatically. See [block Schur scope and API](docs/api.md#block-schur-path).
-
-Exit code 0 means the command produced its normal output. A solve may return `iteration_limit`, `time_limit`, `almost_solved`, `primal_infeasible`, `dual_infeasible`, or another IPM status with exit code 0. Always inspect `status` and `solution_kind`; only `solved` means the full original-data residual tests passed. Independent conic and application checks remain the caller's responsibility. Input, option, unsupported-model, and setup errors exit 1 and write to stderr.
-
-Time is checked between iterations. The block-Schur path enforces a 512 MiB default Schur-matrix cap (overridable via `block_schur_bytes` in the C ABI). Use an external supervisor for hard wall-time and memory bounds.
-
-## Test and license
-
-```sh
-cargo test --locked -j1
-cargo test --locked -j1 --features ffi,experimental-projection,native-lapack
-make check FEATURES=ffi,experimental-projection
-make ffi-smoke FEATURES=ffi,experimental-projection,native-lapack
-cargo fmt --all -- --check
-cargo clippy --all-targets --locked -j1 -- -D warnings
-```
-
-The native tests require the platform library above. Numerical tests cover conversion, NT scaling, Newton identities, SOC scaling and step lengths, Schur assembly, compensated QDLDL, analytic optima, original-coordinate recovery, malformed input, and resource guards.
-
-`make package` verifies the `crates.io` source crate archive with `cargo package --locked`.
-`make pages FEATURES=ffi,experimental-projection,native-lapack` compiles the Typst manual, tutorial, and design note PDFs and assembles the static release site in `_site/`.
-
-Original Rust implementation under Apache-2.0; see [LICENSE](LICENSE). Native system libraries are not bundled. Dependency notices are listed in [third-party notices](THIRD_PARTY_NOTICES.md). See [CHANGELOG](CHANGELOG.md) and [distribution instructions](docs/release.md).
+Licensed under [Apache-2.0](LICENSE).

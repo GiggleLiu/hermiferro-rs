@@ -6,8 +6,6 @@ pub(crate) mod direct_kkt;
 pub(crate) mod qdldl;
 pub(crate) mod solver;
 
-#[cfg(all(feature = "native-lapack", feature = "experimental-projection"))]
-pub(crate) use cones::NativeHermitianEigenWorkspace;
 pub(crate) use cones::{CompositeCone, ConeBlock, HermitianEigenChecker, soc_violation};
 pub use cones::{ConeSpec, RealPsdCone, SecondOrderCone};
 pub use csc::CscMatrix;

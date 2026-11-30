@@ -12,8 +12,6 @@ mod hermitian_kkt;
 pub mod ipm;
 #[cfg(feature = "native-lapack")]
 mod native_lapack;
-#[cfg(feature = "experimental-projection")]
-pub mod projection;
 mod schur_factor;
 mod structured_kkt;
 

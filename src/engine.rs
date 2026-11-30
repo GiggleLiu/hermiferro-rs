@@ -9,14 +9,12 @@ use serde_json::Value;
 pub enum Engine {
     #[default]
     Ipm,
-    Projection,
 }
 
 /// Solver options shared by the CLI and JSON/binary C ABI.
 ///
-/// Leaving `block_schur` as `None` enables block-Schur KKT elimination for `ipm`
-/// (with automatic fallback to direct QDLDL on non-Gram models) and leaves it
-/// disabled for `projection`.
+/// Leaving `block_schur` as `None` enables block-Schur KKT elimination
+/// (with automatic fallback to direct QDLDL on non-Gram models).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SolveOptions {
@@ -52,9 +50,6 @@ fn solve_typed(problem: &CanonicalProblem, options: &SolveOptions) -> Result<Gen
     if options.num_threads == 0 {
         return Err(Error::new("num_threads must be positive"));
     }
-    if options.num_threads > 1 && options.engine != Engine::Ipm {
-        return Err(Error::new("num_threads > 1 requires the ipm engine"));
-    }
     match options.engine {
         Engine::Ipm => {
             let block_schur = options.block_schur.unwrap_or(true);
@@ -74,37 +69,6 @@ fn solve_typed(problem: &CanonicalProblem, options: &SolveOptions) -> Result<Gen
                 verbose: options.verbose,
             };
             crate::general::solve(problem, &settings)
-        }
-        Engine::Projection => {
-            #[cfg(feature = "experimental-projection")]
-            {
-                if options.block_schur_bytes.is_some() {
-                    return Err(Error::new(
-                        "block_schur_bytes requires the ipm engine with block_schur enabled",
-                    ));
-                }
-                if options.chordal_decomposition {
-                    return Err(Error::new(
-                        "chordal_decomposition is not supported by the projection engine",
-                    ));
-                }
-                if options.block_schur == Some(true) {
-                    return Err(Error::new("block_schur requires the ipm engine"));
-                }
-                let settings = GeneralSettings {
-                    tolerance: options.tolerance,
-                    max_iterations: options.max_iterations,
-                    seconds: options.seconds,
-                    block_schur: false,
-                    verbose: options.verbose,
-                    ..Default::default()
-                };
-                crate::projection::solve(problem, &settings)
-            }
-            #[cfg(not(feature = "experimental-projection"))]
-            Err(Error::new(
-                "projection engine is unavailable; rebuild with feature experimental-projection",
-            ))
         }
     }
 }

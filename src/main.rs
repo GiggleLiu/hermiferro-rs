@@ -20,8 +20,7 @@ COMMANDS:
   solve    Write a solution/status JSON object in original input coordinates.
 
 SOLVE OPTIONS:
-  --engine NAME         ipm (default) or projection.
-                        Projection requires the experimental-projection feature.
+  --engine NAME         ipm (default).
   --tolerance N         Internal residual tolerance (default: 1e-9).
   --seconds N           Time checked between iterations (default: 30).
   --max-iterations N    Solver iteration limit (default: 200).
@@ -75,9 +74,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Some("--engine") => {
                     settings.engine = match value {
                         "ipm" => Engine::Ipm,
-                        "projection" => Engine::Projection,
                         _ => {
-                            return Err("engine must be ipm or projection".into());
+                            return Err("engine must be ipm".into());
                         }
                     }
                 }

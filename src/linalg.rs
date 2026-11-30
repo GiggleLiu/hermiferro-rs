@@ -46,36 +46,6 @@ pub const fn cholesky_backend() -> &'static str {
     }
 }
 
-/// Shared one-time Linux LP64 OpenBLAS ABI guard. OpenBLAS formats a shared
-/// static buffer inside `openblas_get_config`, so all callers synchronize here.
-#[cfg(all(target_os = "linux", target_env = "gnu", feature = "native-lapack"))]
-pub(crate) fn check_openblas_lp64_once(caller: &'static str) -> Result<()> {
-    static VALIDATION: std::sync::OnceLock<Result<()>> = std::sync::OnceLock::new();
-    VALIDATION
-        .get_or_init(|| {
-            unsafe extern "C" {
-                fn openblas_get_config() -> *const std::ffi::c_char;
-            }
-            // SAFETY: the linked OpenBLAS C API returns its static NUL-terminated config.
-            let pointer = unsafe { openblas_get_config() };
-            if pointer.is_null() {
-                return Err(Error::new("OpenBLAS returned null build configuration"));
-            }
-            // SAFETY: the pointer contract above guarantees a static C string.
-            let config = unsafe { std::ffi::CStr::from_ptr(pointer) }.to_bytes();
-            if config
-                .windows(b"USE64BITINT".len())
-                .any(|part| part == b"USE64BITINT")
-            {
-                return Err(Error::new(format!(
-                    "{caller} requires LP64 OpenBLAS; USE64BITINT/ILP64 is unsupported"
-                )));
-            }
-            Ok(())
-        })
-        .clone()
-}
-
 pub fn check_finite(a: &Matrix) -> Result<()> {
     for j in 0..a.ncols() {
         for i in 0..a.nrows() {

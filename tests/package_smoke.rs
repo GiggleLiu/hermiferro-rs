@@ -131,15 +131,3 @@ fn cli_ipm_engine_respects_block_schur_flags() {
         Some(1)
     );
 }
-
-#[test]
-fn cli_projection_rejects_unsupported_models_or_reports_missing_feature() {
-    let output = cli(&["solve", FIXTURE, "--engine", "projection"]);
-    assert_eq!(output.status.code(), Some(1));
-    let error = String::from_utf8_lossy(&output.stderr);
-    if cfg!(feature = "experimental-projection") {
-        assert!(error.contains("projection requires Hermitian Gram blocks"));
-    } else {
-        assert!(error.contains("rebuild with feature experimental-projection"));
-    }
-}

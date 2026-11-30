@@ -35,9 +35,7 @@ The optional `hermitian_blocks` array contains distinct, zero-based indices into
 
 Each upper column stores its off-diagonal real and imaginary components, followed by the real diagonal. Both off-diagonal components carry `sqrt(2)`: for order two the vector is `[X00, sqrt(2) Re X01, sqrt(2) Im X01, X11]`. The implicit lower entry is `conj(X01)`. This convention preserves the real trace inner product, so primal/dual residuals and Farkas certificates use the same real canonical equations. The field describes cone rows, not decision variables: general affine maps into Hermitian cones are supported.
 
-The C ABI and `solve --engine ipm` support native Hermitian blocks in all builds. The Julia binding converts MOI's real-triangle then imaginary-triangle ordering and recovers both primal and dual vectors. No feasible initial primal or dual point is required.
-
-For `--engine projection`, each cone row must select a distinct column with a negative coefficient and zero offset. A column absent from all cone rows is free and may occur in the equalities or objective. For example, NCTSSoS can store a free complex moment as two scalar columns. Both are returned in the original column order in `x`.
+The C ABI and `solve --engine ipm` support native Hermitian blocks in all builds. No feasible initial primal or dual point is required.
 
 ## Native second-order cone blocks
 

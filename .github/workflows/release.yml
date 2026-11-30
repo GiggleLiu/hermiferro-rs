@@ -24,25 +24,25 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            features: ffi,experimental-projection,native-lapack
+            features: ffi,native-lapack
             libname: libhermiferro.dylib
             backend: native
             smoke: true
           - os: macos-latest
             target: x86_64-apple-darwin
-            features: ffi,experimental-projection,native-lapack
+            features: ffi,native-lapack
             libname: libhermiferro.dylib
             backend: native
             smoke: false
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            features: ffi,experimental-projection
+            features: ffi
             libname: libhermiferro.so
             backend: portable
             smoke: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            features: ffi,experimental-projection
+            features: ffi
             libname: hermiferro.dll
             backend: portable
             smoke: true
@@ -80,7 +80,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/hermiferro" "dist/${pkg}/hermiferro"
           cp "target/${{ matrix.target }}/release/${{ matrix.libname }}" "dist/${pkg}/${{ matrix.libname }}"
           chmod 755 "dist/${pkg}/hermiferro" "dist/${pkg}/${{ matrix.libname }}"
-          cp LICENSE README.md THIRD_PARTY_NOTICES.md "dist/${pkg}/"
+          cp LICENSE README.md "dist/${pkg}/"
           file "dist/${pkg}/hermiferro" "dist/${pkg}/${{ matrix.libname }}"
           tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
           if [ "${{ matrix.smoke }}" = "true" ]; then
@@ -101,7 +101,7 @@ jobs:
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\hermiferro.exe" (Join-Path $stage "hermiferro.exe")
           Copy-Item "target\${{ matrix.target }}\release\hermiferro.dll" (Join-Path $stage "hermiferro.dll")
-          Copy-Item "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md" $stage
+          Copy-Item "LICENSE", "README.md" $stage
           Compress-Archive -Path $stage -DestinationPath "dist\$pkg.zip" -Force
           python -c "import tarfile, pathlib; p=pathlib.Path('dist')/'$pkg'; tf=tarfile.open(f'dist/{p.name}.tar.gz','w:gz'); [tf.add(f, arcname=f'{p.name}/{f.name}') for f in sorted(p.iterdir())]; tf.close()"
           & (Join-Path $stage "hermiferro.exe") --version

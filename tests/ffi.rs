@@ -142,43 +142,6 @@ fn explicit_general_engine_uses_same_owned_abi() {
 }
 
 #[test]
-fn projection_capability_matches_json_dispatch() {
-    assert_eq!(
-        hermiferro::ffi::hermiferro_supports_projection(),
-        u32::from(cfg!(feature = "experimental-projection"))
-    );
-    let result = call(
-        PROBLEM.as_bytes(),
-        br#"{"engine":"projection","max_iterations":2048}"#,
-    );
-    assert_eq!(result["status"], "error");
-    let error = result["error"].as_str().unwrap();
-    if cfg!(feature = "experimental-projection") {
-        assert!(error.contains("projection requires Hermitian Gram blocks"));
-        for (settings, option) in [
-            (
-                br#"{"engine":"projection","chordal_decomposition":true}"#.as_slice(),
-                "chordal_decomposition",
-            ),
-            (
-                br#"{"engine":"projection","block_schur":true}"#.as_slice(),
-                "block_schur",
-            ),
-            (
-                br#"{"engine":"projection","block_schur_bytes":512}"#.as_slice(),
-                "block_schur_bytes",
-            ),
-        ] {
-            let result = call(PROBLEM.as_bytes(), settings);
-            assert_eq!(result["status"], "error");
-            assert!(result["error"].as_str().unwrap().contains(option));
-        }
-    } else {
-        assert!(error.contains("rebuild with feature experimental-projection"));
-    }
-}
-
-#[test]
 fn binary_c_abi_matches_json_and_guards_null_or_bad_inputs() {
     use hermiferro::ffi::{
         HermiferroBinaryProblem, HermiferroBinaryResult, hermiferro_binary_result_free,

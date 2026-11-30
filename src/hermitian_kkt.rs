@@ -59,53 +59,6 @@ pub(crate) struct Layout {
 
 impl Layout {
     pub(crate) fn new(a: &CscMatrix, cones: &[ConeSpec]) -> Result<Self> {
-        Self::with_equalities(a, cones, None)
-    }
-
-    #[cfg(feature = "experimental-projection")]
-    pub(crate) fn for_projection(a: &CscMatrix, cones: &[ConeSpec]) -> Result<(Self, Vec<usize>)> {
-        let eq = match cones.first() {
-            Some(ConeSpec::Zero(m)) => *m,
-            _ => 0,
-        };
-        // The product coordinates are the original cone rows, then all
-        // unconstrained columns. Julia can interleave the two in the raw model.
-        let width =
-            a.m.checked_sub(eq).filter(|&m| m <= a.n).ok_or_else(|| {
-                Error::new("projection requires a distinct variable per cone row")
-            })?;
-        let mut columns = vec![usize::MAX; width];
-        for column in 0..a.n {
-            let mut selected = false;
-            for k in a.colptr[column]..a.colptr[column + 1] {
-                let row = a.rowval[k];
-                if row < eq || a.nzval[k] == 0.0 {
-                    continue;
-                }
-                let entry = &mut columns[row - eq];
-                if selected || *entry != usize::MAX || a.nzval[k] >= 0.0 {
-                    return Err(Error::new(
-                        "projection requires a distinct negative selector per cone row",
-                    ));
-                }
-                *entry = column;
-                selected = true;
-            }
-            if !selected {
-                columns.push(column);
-            }
-        }
-        if columns.len() != a.n {
-            return Err(Error::new("projection cone selector omits a cone row"));
-        }
-        Ok((Self::with_equalities(a, cones, Some(&columns))?, columns))
-    }
-
-    fn with_equalities(
-        a: &CscMatrix,
-        cones: &[ConeSpec],
-        projection_columns: Option<&[usize]>,
-    ) -> Result<Self> {
         let mut eq = 0;
         let mut n = 0usize;
         let mut blocks = Vec::new();
@@ -141,8 +94,7 @@ impl Layout {
             });
             n = end;
         }
-        let cone_width = n;
-        if n == 0 || (projection_columns.is_none() && a.n != n) || eq.checked_add(n) != Some(a.m) {
+        if n == 0 || a.n != n || eq.checked_add(n) != Some(a.m) {
             return Err(Error::new(
                 "Hermitian Schur requires one variable per cone coordinate",
             ));
@@ -151,20 +103,15 @@ impl Layout {
         let mut counts = vec![0usize; eq];
         let mut f = Vec::new();
         let mut overlapping_equalities = false;
-        let allow_overlap = projection_columns.is_some()
-            || blocks.iter().all(|block| {
-                matches!(
-                    block.kind,
-                    BlockKind::Hermitian(_) | BlockKind::SecondOrder(_)
-                )
-            });
+        let allow_overlap = blocks.iter().all(|block| {
+            matches!(
+                block.kind,
+                BlockKind::Hermitian(_) | BlockKind::SecondOrder(_)
+            )
+        });
         for (column, diagonal) in d.iter_mut().enumerate() {
-            let raw = projection_columns.map_or(column, |columns| columns[column]);
-            if column >= cone_width {
-                *diagonal = 1.0;
-            }
             let first = f.len();
-            for k in a.colptr[raw]..a.colptr[raw + 1] {
+            for k in a.colptr[column]..a.colptr[column + 1] {
                 let row = a.rowval[k];
                 let value = a.nzval[k];
                 if !value.is_finite() {

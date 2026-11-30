@@ -4,7 +4,7 @@ Default builds use `colmat 0.34.0` for Cholesky, SVD, eigensolves, triangular so
 
 ```sh
 cargo build --release --locked -j1 --features native-lapack
-cargo build --release --locked -j1 --features ffi,experimental-projection,native-lapack
+cargo build --release --locked -j1 --features ffi,native-lapack
 ```
 
 `native-lapack` links a system library. Supported targets are 64-bit macOS (13.3 or newer with Accelerate `NEWLAPACK`) and 64-bit GNU/Linux with LP64 OpenBLAS providing `dpotrf_`, `dpotrs_`, `cblas_dtrsv`, `zheevd_`, and `openblas_get_config`. The Linux development linker name must be `libopenblas`, such as the LP64 `libopenblas-dev` package on Ubuntu. The feature requires LP64 symbols and rejects unsupported targets at compile time.
@@ -23,9 +23,7 @@ The wrapper checks the matrix dimension, conversion to 32-bit C integers, `n*n`,
 
 ## Hermitian cone eigenvalues
 
-With `native-lapack`, the native `ipm` engine uses system `zheevd_` for Hermitian cone margins, step bounds (values only), and Gondzio centrality spectral projections (eigenvectors). It reuses per-cone workspace sized by LAPACK. `colmat 0.34.0` computes the cone products, cone Cholesky factors, SVD, and original-data Hermitian PSD checks. Native `ipm` solve JSON reports `colmat-0.34.0+accelerate-lp64-zheevd` or `colmat-0.34.0+openblas-lp64-zheevd` in `blas_backend` when the model has Hermitian blocks.
-
-The experimental projection engine also requests eigenvectors (LAPACK `JOBZ=V`) to recover the positive part of each Hermitian block, reconstructing the smaller of the positive and negative eigenspaces with serial `colmat`. Without `native-lapack`, both engines compute eigenvalues and eigenvectors with serial `colmat`.
+With `native-lapack`, the native `ipm` engine uses system `zheevd_` for Hermitian cone margins, step bounds (values only), and Gondzio centrality spectral projections (eigenvectors). It reuses per-cone workspace sized by LAPACK. `colmat 0.34.0` computes the cone products, cone Cholesky factors, SVD, and original-data Hermitian PSD checks. Native `ipm` solve JSON reports `colmat-0.34.0+accelerate-lp64-zheevd` or `colmat-0.34.0+openblas-lp64-zheevd` in `blas_backend` when the model has Hermitian blocks. Without `native-lapack`, eigenvalues and eigenvectors are computed with serial `colmat`.
 
 ## Threading and licensing
 

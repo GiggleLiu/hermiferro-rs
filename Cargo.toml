@@ -16,7 +16,6 @@ include = [
   "/LICENSE",
   "/README.md",
   "/CHANGELOG.md",
-  "/THIRD_PARTY_NOTICES.md",
   "/src/**",
   "/tests/**",
   "/examples/**",
@@ -35,7 +34,6 @@ strip = "symbols"
 
 [features]
 default = []
-experimental-projection = []
 native-lapack = []
 ffi = []
 
@@ -44,17 +42,3 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 colmat = { version = "0.34.0", default-features = false, features = ["std", "linalg", "sparse-linalg"] }
 num-complex = "0.4"
-
-[[example]]
-name = "ipm_worker"
-test = true
-
-[[example]]
-name = "projection_worker"
-required-features = ["experimental-projection"]
-test = false
-
-[[example]]
-name = "hermitian_eigen_bench"
-required-features = ["native-lapack"]
-test = false

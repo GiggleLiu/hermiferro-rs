@@ -1,6 +1,6 @@
 # Working on hermiferro-rs
 
-Read `README.md` for engine selection and `docs/input-format.md` for matrix coordinates. The unified native pure-Rust HSD-IPM engine lives in `src/ipm/` and `src/general.rs`, with block-Schur KKT solvers in `src/structured_kkt.rs`, `src/block_kkt.rs`, `src/hermitian_kkt.rs`, and `src/schur.rs`. The Hermitian projection solver lives in `src/projection.rs` and `src/projection/`. The four-site NCTSSoS reproduction commands are in `benchmarks/hubbard/README.md`.
+Read `README.md` for overview and `docs/input-format.md` for matrix coordinates. The unified native pure-Rust HSD-IPM engine lives in `src/ipm/` and `src/general.rs`, with block-Schur KKT solvers in `src/structured_kkt.rs`, `src/block_kkt.rs`, `src/hermitian_kkt.rs`, and `src/schur.rs`.
 
 Run `make check` for the portable backend. Run `make check FEATURES=native-lapack` on a documented native target. `make docs` and `make package` verify the documentation and Cargo archive. Use one build job on this development machine. Do not run builds or numerical audits concurrently with benchmark timing.
 
