@@ -620,8 +620,7 @@ fn block_schur_without_equalities() {
 }
 
 #[test]
-fn block_schur_falls_back_for_overlapping_supports_and_affine_offsets() {
-    let overlap = gram_two(&[([1., 0., 1.], 2.), ([1., 0., 0.], 1.)], [0., 0., 1.]);
+fn block_schur_falls_back_for_affine_offsets() {
     // This has fixed PSD diagonal offsets and one free off-diagonal variable.
     let affine = problem(
         vec![1., 0., 1.],
@@ -630,17 +629,98 @@ fn block_schur_falls_back_for_overlapping_supports_and_affine_offsets() {
         0,
         &[(1, 0, -std::f64::consts::SQRT_2)],
     );
-    for (p, expected) in [(overlap, 1.), (affine, 6.)] {
-        let result = solve(&p, &block_settings()).unwrap();
-        assert_eq!(result.status, "solved", "{result:?}");
-        assert_ne!(result.kkt_backend, "block-schur");
-        assert_eq!(result.schur_backend, None);
-        assert!(
-            serde_json::to_value(&result)
-                .unwrap()
-                .get("schur_backend")
-                .is_none()
-        );
-        assert!((result.primal_objective.unwrap() - expected).abs() < 1e-8);
+    let result = solve(&affine, &block_settings()).unwrap();
+    assert_eq!(result.status, "solved", "{result:?}");
+    assert_ne!(result.kkt_backend, "block-schur");
+    assert_eq!(result.schur_backend, None);
+    assert!(
+        serde_json::to_value(&result)
+            .unwrap()
+            .get("schur_backend")
+            .is_none()
+    );
+    assert!((result.primal_objective.unwrap() - 6.).abs() < 1e-8);
+}
+
+// Gram model in cone coordinates: s = x for every coordinate, so equality
+// rows act directly on (svec or Hermitian-packed) cone entries.
+fn gram_model(
+    blocks: Vec<i64>,
+    hermitian_blocks: Vec<usize>,
+    equalities: &[(&[(usize, f64)], f64)],
+    c: Vec<f64>,
+) -> CanonicalProblem {
+    let (eq, n) = (equalities.len(), c.len());
+    let mut b: Vec<_> = equalities.iter().map(|(_, rhs)| *rhs).collect();
+    b.extend(std::iter::repeat_n(0., n));
+    let mut entries = Vec::new();
+    for (row, (terms, _)) in equalities.iter().enumerate() {
+        entries.extend(terms.iter().map(|&(col, value)| (row, col, value)));
     }
+    entries.extend((0..n).map(|j| (eq + j, j, -1.)));
+    let mut p = problem(b, c, blocks, eq, &entries);
+    p.hermitian_blocks = hermitian_blocks;
+    p.objective_offset = 0.;
+    p
+}
+
+fn assert_matches_qdldl(p: &CanonicalProblem, rows_removed: usize) {
+    let schur = solve(p, &block_settings()).unwrap();
+    assert_checked_point(p, &schur);
+    assert_eq!(schur.equality_rows_removed, rows_removed);
+    let generic = solve(
+        p,
+        &GeneralSettings {
+            block_schur: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(generic.status, "solved", "{generic:?}");
+    assert_eq!(generic.kkt_backend, "qdldl");
+    let (a, b) = (
+        schur.primal_objective.unwrap(),
+        generic.primal_objective.unwrap(),
+    );
+    assert!((a - b).abs() < 1e-7 * (1. + b.abs()), "{a} != {b}");
+}
+
+#[test]
+fn block_schur_accepts_overlapping_supports() {
+    let p = gram_two(&[([1., 0., 1.], 2.), ([1., 0., 0.], 1.)], [0., 0., 1.]);
+    let result = solve(&p, &block_settings()).unwrap();
+    assert_checked_point(&p, &result);
+    assert!((result.primal_objective.unwrap() - 1.).abs() < 1e-8);
+
+    // Real PSD blocks of order 3 and 2 plus a diagonal block. Rows share
+    // coordinates within and across blocks, as moment-form Gram models do.
+    let rows: [(&[(usize, f64)], f64); 5] = [
+        (&[(0, 1.), (6, 1.), (9, 1.)], 2.),
+        (&[(0, 1.), (2, 1.), (8, 1.)], 3.),
+        (&[(1, 1.), (9, 1.), (10, -1.)], 0.4),
+        (&[(5, 1.), (4, 1.), (8, 1.)], 1.5),
+        (&[(3, 1.), (7, 1.), (10, 1.)], 0.2),
+    ];
+    let c = vec![1., 0.3, 1., 0., 0., 1., 1., -0.2, 1., 1., 0.5];
+    assert_matches_qdldl(&gram_model(vec![3, 2, -2], vec![], &rows, c.clone()), 0);
+
+    // A dependent row (the sum of rows 0 and 1) is removed before block Schur.
+    let sum: &[(usize, f64)] = &[(0, 2.), (2, 1.), (6, 1.), (8, 1.), (9, 1.)];
+    let mut dependent = rows.to_vec();
+    dependent.push((sum, 5.));
+    assert_matches_qdldl(&gram_model(vec![3, 2, -2], vec![], &dependent, c), 1);
+}
+
+#[test]
+fn hermitian_block_schur_accepts_overlapping_mixed_supports() {
+    // Hermitian [H00, sqrt2 Re H01, sqrt2 Im H01, H11], real [Y00, sqrt2 Y01,
+    // Y11] and one orthant coordinate, all shared by several rows.
+    let rows: [(&[(usize, f64)], f64); 4] = [
+        (&[(0, 1.), (4, 1.), (7, 1.)], 2.),
+        (&[(3, 1.), (4, 1.), (6, 1.)], 3.),
+        (&[(1, 1.), (7, 1.), (5, 1.)], 0.3),
+        (&[(2, 1.), (6, 1.)], 1.2),
+    ];
+    let c = vec![1., 0., 0.3, 1., 1., 0., 1., 1.];
+    assert_matches_qdldl(&gram_model(vec![2, 2, -1], vec![0], &rows, c), 0);
 }

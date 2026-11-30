@@ -41,6 +41,49 @@ struct Block {
     rows: Vec<(usize, Vec<Entry>)>,
     singletons: Vec<(usize, Entry)>,
     sing_buckets: Vec<ColBucket>,
+    // Per general row: distinct matrix indices of its entries and the
+    // contraction kernel chosen for it.
+    touched: Vec<Vec<usize>>,
+    kernels: Vec<RowKernel>,
+}
+
+/// Contraction kernel for one general row `j` of a block, after the F1/F2/F3
+/// formulas of Fujisawa, Kojima and Nakata (Math. Program. 79, 1997). Each
+/// computes `<A_i, W A_j W>` for the block's singleton rows and for the
+/// general rows from `j` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKernel {
+    /// F3: contract coefficient pairs directly with entries of `W`.
+    Pairs,
+    /// F2: form `A_j W` on the touched indices `T` of `A_j`, then evaluate each
+    /// required entry of `W A_j W` as a dot product of length `|T|`.
+    Products,
+    /// F1: form the upper triangle of `W A_j W` by one triangular GEMM.
+    Gemm,
+}
+
+/// Cost of one GEMM multiply-add relative to a scattered scalar multiply-add.
+const GEMM_FLOP_COST: f64 = 0.25;
+
+impl RowKernel {
+    /// Estimated multiply-adds for a row with `nnz` entries over `touched`
+    /// distinct indices that contracts against `targets` entries.
+    fn choose(side: usize, nnz: usize, touched: usize, targets: usize) -> Self {
+        let (side, nnz, touched, targets) =
+            (side as f64, nnz as f64, touched as f64, targets as f64);
+        // Each coefficient pair reads four scattered entries of W.
+        let pairs = 3.0 * nnz * targets;
+        let setup = 2.0 * nnz * side + side * touched;
+        let products = setup + side * touched + targets * touched;
+        let gemm = setup + GEMM_FLOP_COST * 0.5 * side * side * touched + targets;
+        if pairs <= products && pairs <= gemm {
+            Self::Pairs
+        } else if products <= gemm {
+            Self::Products
+        } else {
+            Self::Gemm
+        }
+    }
 }
 pub struct SparseSchur {
     m: usize,
@@ -116,11 +159,35 @@ impl SparseSchur {
                         .filter(|(_, (rs, _, _))| !rs.is_empty())
                         .map(|(col, (rows, r, val))| ColBucket { col, rows, r, val })
                         .collect();
+                    let touched: Vec<Vec<usize>> = general
+                        .iter()
+                        .map(|(_, entries)| {
+                            let mut indices: Vec<usize> =
+                                entries.iter().flat_map(|e| [e.row, e.col]).collect();
+                            indices.sort_unstable();
+                            indices.dedup();
+                            indices
+                        })
+                        .collect();
+                    let mut targets =
+                        singletons.len() + general.iter().map(|(_, e)| e.len()).sum::<usize>();
+                    let kernels = general
+                        .iter()
+                        .zip(&touched)
+                        .map(|((_, entries), touched)| {
+                            let kernel =
+                                RowKernel::choose(side, entries.len(), touched.len(), targets);
+                            targets -= entries.len();
+                            kernel
+                        })
+                        .collect();
                     Block {
                         side,
                         rows: general,
                         singletons,
                         sing_buckets,
+                        touched,
+                        kernels,
                     }
                 })
                 .collect(),
@@ -193,6 +260,7 @@ impl SparseSchur {
             out.col_as_slice_mut(j)[j..].fill(0.0);
         }
         let workers = threads.max(1);
+        let mut work = GeneralRowWork::default();
         for (block, &w) in self.blocks.iter().zip(blocks) {
             let n_sing = block.singletons.len();
             if workers > 1 && n_sing >= 128 {
@@ -264,54 +332,13 @@ impl SparseSchur {
                     }
                 }
             }
-            if !block.rows.is_empty() && block.side >= 16 && (n_sing + block.rows.len()) >= 32 {
-                accumulate_general_via_gemm(block, w, out);
-            } else {
-                for (i, a) in &block.singletons {
-                    for (j, entries) in &block.rows {
-                        let mut value = 0.0;
-                        for b in entries {
-                            let coefficient = a.value * b.value;
-                            value += if b.row == b.col {
-                                2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
-                            } else {
-                                2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
-                                    + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
-                            };
-                        }
-                        let (row, col) = ((*i).max(*j), (*i).min(*j));
-                        out[(row, col)] += value;
-                    }
+            accumulate_general_rows(block, w, &mut work, |i, j, value| {
+                if i >= j {
+                    out[(i, j)] += value;
+                } else {
+                    out[(j, i)] += value;
                 }
-                for (p, (i, ai)) in block.rows.iter().enumerate() {
-                    for (j, aj) in &block.rows[..=p] {
-                        let mut value = 0.0;
-                        for a in ai {
-                            for b in aj {
-                                let coefficient = a.value * b.value;
-                                let contraction = match (a.row == a.col, b.row == b.col) {
-                                    (true, true) => {
-                                        coefficient * w[(a.row, b.row)] * w[(a.row, b.row)]
-                                    }
-                                    (true, false) => {
-                                        2.0 * (coefficient * w[(a.row, b.row)] * w[(a.row, b.col)])
-                                    }
-                                    (false, true) => {
-                                        2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
-                                    }
-                                    (false, false) => {
-                                        2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
-                                            + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
-                                    }
-                                };
-                                value += contraction;
-                            }
-                        }
-                        let (row, col) = ((*i).max(*j), (*i).min(*j));
-                        out[(row, col)] += value;
-                    }
-                }
-            }
+            });
         }
         for j in 0..self.m {
             crate::finite(&out.col_as_slice(j)[j..], "Schur contraction")?;
@@ -366,6 +393,7 @@ impl SparseSchur {
             }
         }
         sparse.clear_values();
+        let mut work = GeneralRowWork::default();
         for (block, w) in self.blocks.iter().zip(blocks) {
             for q in 0..block.singletons.len() {
                 let (j, b) = &block.singletons[q];
@@ -379,46 +407,13 @@ impl SparseSchur {
                     }
                 });
             }
-            for (i, a) in &block.singletons {
-                for (j, entries) in &block.rows {
-                    let mut value = 0.0;
-                    for b in entries {
-                        let coefficient = a.value * b.value;
-                        value += if b.row == b.col {
-                            2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
-                        } else {
-                            2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
-                                + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
-                        };
-                    }
-                    sparse.add_entry(*i, *j, value)?;
+            let mut result = Ok(());
+            accumulate_general_rows(block, w, &mut work, |i, j, value| {
+                if result.is_ok() {
+                    result = sparse.add_entry(i, j, value);
                 }
-            }
-            for (p, (i, ai)) in block.rows.iter().enumerate() {
-                for (j, aj) in &block.rows[..=p] {
-                    let mut value = 0.0;
-                    for a in ai {
-                        for b in aj {
-                            let coefficient = a.value * b.value;
-                            let contraction = match (a.row == a.col, b.row == b.col) {
-                                (true, true) => coefficient * w[(a.row, b.row)] * w[(a.row, b.row)],
-                                (true, false) => {
-                                    2.0 * (coefficient * w[(a.row, b.row)] * w[(a.row, b.col)])
-                                }
-                                (false, true) => {
-                                    2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
-                                }
-                                (false, false) => {
-                                    2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
-                                        + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
-                                }
-                            };
-                            value += contraction;
-                        }
-                    }
-                    sparse.add_entry(*i, *j, value)?;
-                }
-            }
+            });
+            result?;
         }
         Ok(())
     }
@@ -539,87 +534,163 @@ fn accumulate_singleton_col(
     }
 }
 
-fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix) {
-    let side = block.side;
-    let mut slot = vec![usize::MAX; side];
-    let mut touched = Vec::with_capacity(side);
-    let mut u_buf = Vec::new();
-    let mut vt_buf = Vec::new();
-    let mut m_buf = vec![0.0; side * side];
+/// Reusable buffers for `accumulate_general_rows`.
+#[derive(Default)]
+struct GeneralRowWork {
+    slot: Vec<usize>,
+    // (A_j W) restricted to touched rows, row-major |T| x side.
+    vt: Vec<f64>,
+    // Its transpose, so that each column of A_j W is contiguous.
+    vc: Vec<f64>,
+    // W[T, :] transposed (side x |T| row-major), or W[:, T] for the GEMM.
+    u: Vec<f64>,
+    m: Vec<f64>,
+}
 
-    for (p, (j, entries)) in block.rows.iter().enumerate() {
-        if entries.is_empty() {
+/// One coefficient-pair term of `<A_a, W A_b W>` (F3).
+#[inline]
+fn pair_contraction(a: &Entry, b: &Entry, w: &Matrix) -> f64 {
+    let coefficient = a.value * b.value;
+    match (a.row == a.col, b.row == b.col) {
+        (true, true) => coefficient * w[(a.row, b.row)] * w[(a.row, b.row)],
+        (true, false) => 2.0 * (coefficient * w[(a.row, b.row)] * w[(a.row, b.col)]),
+        (false, true) => 2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)]),
+        (false, false) => {
+            2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
+                + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
+        }
+    }
+}
+
+/// Contract `<A_i, M>` for all singleton rows and the general rows from
+/// position `p` on, where `m(r, c)` reads the symmetric `M = W A_j W`.
+#[inline]
+fn emit_targets(
+    block: &Block,
+    p: usize,
+    j: usize,
+    m: impl Fn(usize, usize) -> f64,
+    emit: &mut impl FnMut(usize, usize, f64),
+) {
+    for (i, a) in &block.singletons {
+        emit(*i, j, 2.0 * a.value * m(a.row, a.col));
+    }
+    for (i, ai) in &block.rows[p..] {
+        let value = ai
+            .iter()
+            .map(|a| {
+                if a.row == a.col {
+                    a.value * m(a.row, a.row)
+                } else {
+                    2.0 * a.value * m(a.row, a.col)
+                }
+            })
+            .sum();
+        emit(*i, j, value);
+    }
+}
+
+/// Adds every Schur entry `(i, j)` that has general row `j` of this block as
+/// its source: all singleton rows `i` and the general rows from `j` on.
+/// Each row uses the kernel chosen for it in `SparseSchur::new`.
+fn accumulate_general_rows(
+    block: &Block,
+    w: &Matrix,
+    work: &mut GeneralRowWork,
+    mut emit: impl FnMut(usize, usize, f64),
+) {
+    let side = block.side;
+    work.slot.clear();
+    work.slot.resize(side, usize::MAX);
+    for (p, ((j, entries), touched)) in block.rows.iter().zip(&block.touched).enumerate() {
+        let kernel = block.kernels[p];
+        if kernel == RowKernel::Pairs {
+            for (i, a) in &block.singletons {
+                let value = entries.iter().map(|b| pair_contraction(a, b, w)).sum();
+                emit(*i, *j, value);
+            }
+            for (i, ai) in &block.rows[p..] {
+                let mut value = 0.0;
+                for a in ai {
+                    for b in entries {
+                        value += pair_contraction(a, b, w);
+                    }
+                }
+                emit(*i, *j, value);
+            }
             continue;
         }
-        for e in entries {
-            if slot[e.row] == usize::MAX {
-                slot[e.row] = touched.len();
-                touched.push(e.row);
-            }
-            if slot[e.col] == usize::MAX {
-                slot[e.col] = touched.len();
-                touched.push(e.col);
-            }
-        }
+        // V = A_j W on the touched rows T. Off-diagonal entries are symmetric.
         let mr = touched.len();
-        u_buf.resize(side * mr, 0.0);
-        vt_buf.resize(mr * side, 0.0);
-        vt_buf[..mr * side].fill(0.0);
-        for (local, &idx) in touched.iter().enumerate() {
-            u_buf[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(idx));
+        for (local, &index) in touched.iter().enumerate() {
+            work.slot[index] = local;
         }
+        work.vt.clear();
+        work.vt.resize(mr * side, 0.0);
         for e in entries {
-            let lr = slot[e.row];
-            let w_c = w.col_as_slice(e.col);
-            let vt_r = &mut vt_buf[lr * side..(lr + 1) * side];
-            for (dst, &src) in vt_r.iter_mut().zip(w_c) {
+            let row = work.slot[e.row];
+            let target = &mut work.vt[row * side..(row + 1) * side];
+            for (dst, &src) in target.iter_mut().zip(w.col_as_slice(e.col)) {
                 *dst += e.value * src;
             }
             if e.row != e.col {
-                let lc = slot[e.col];
-                let w_r = w.col_as_slice(e.row);
-                let vt_c = &mut vt_buf[lc * side..(lc + 1) * side];
-                for (dst, &src) in vt_c.iter_mut().zip(w_r) {
+                let col = work.slot[e.col];
+                let target = &mut work.vt[col * side..(col + 1) * side];
+                for (dst, &src) in target.iter_mut().zip(w.col_as_slice(e.row)) {
                     *dst += e.value * src;
                 }
             }
         }
-        for &idx in &touched {
-            slot[idx] = usize::MAX;
+        for &index in touched {
+            work.slot[index] = usize::MAX;
         }
-        touched.clear();
-
-        triangular_matmul(
-            MatMut::from_column_major_slice_mut(&mut m_buf, side, side),
-            BlockStructure::TriangularUpper,
-            Accum::Replace,
-            MatRef::from_column_major_slice(&u_buf[..side * mr], side, mr),
-            BlockStructure::Rectangular,
-            MatRef::from_row_major_slice(&vt_buf[..mr * side], mr, side),
-            BlockStructure::Rectangular,
-            1.0,
-            Par::Seq,
-        );
-
-        let split = block.singletons.partition_point(|(i, _)| *i < *j);
-        for (i, a) in &block.singletons[..split] {
-            out[(*j, *i)] += 2.0 * a.value * m_buf[a.row + a.col * side];
-        }
-        let col_j = out.col_as_slice_mut(*j);
-        for (i, a) in &block.singletons[split..] {
-            col_j[*i] += 2.0 * a.value * m_buf[a.row + a.col * side];
-        }
-        for (i, ai) in &block.rows[p..] {
-            let mut value = 0.0;
-            for a in ai {
-                let m_val = m_buf[a.row + a.col * side];
-                value += if a.row == a.col {
-                    a.value * m_val
-                } else {
-                    2.0 * a.value * m_val
-                };
+        work.u.clear();
+        work.u.resize(side * mr, 0.0);
+        if kernel == RowKernel::Gemm {
+            for (local, &index) in touched.iter().enumerate() {
+                work.u[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(index));
             }
-            col_j[*i] += value;
+            work.m.resize(side * side, 0.0);
+            triangular_matmul(
+                MatMut::from_column_major_slice_mut(&mut work.m, side, side),
+                BlockStructure::TriangularUpper,
+                Accum::Replace,
+                MatRef::from_column_major_slice(&work.u, side, mr),
+                BlockStructure::Rectangular,
+                MatRef::from_row_major_slice(&work.vt, mr, side),
+                BlockStructure::Rectangular,
+                1.0,
+                Par::Seq,
+            );
+            let m = &work.m;
+            emit_targets(
+                block,
+                p,
+                *j,
+                |r, c| m[r.min(c) + r.max(c) * side],
+                &mut emit,
+            );
+        } else {
+            work.vc.clear();
+            work.vc.resize(side * mr, 0.0);
+            for (local, &index) in touched.iter().enumerate() {
+                let row = &work.vt[local * side..(local + 1) * side];
+                for (c, &v) in row.iter().enumerate() {
+                    work.vc[c * mr + local] = v;
+                }
+                let w_col = w.col_as_slice(index);
+                for (r, &v) in w_col.iter().enumerate() {
+                    work.u[r * mr + local] = v;
+                }
+            }
+            let (u, vc) = (&work.u, &work.vc);
+            emit_targets(
+                block,
+                p,
+                *j,
+                |r, c| crate::linalg::dot(&u[r * mr..(r + 1) * mr], &vc[c * mr..(c + 1) * mr]),
+                &mut emit,
+            );
         }
     }
 }
@@ -737,7 +808,7 @@ mod lower_tests {
     }
 
     #[test]
-    fn lower_assembly_matches_symmetric_bits_and_factorization_ignores_poisoned_upper() {
+    fn lower_assembly_matches_symmetric_and_factorization_ignores_poisoned_upper() {
         let (form, mut scaling) = fixture();
         let kernel = SparseSchur::new(&form).unwrap();
         assert!(
@@ -767,9 +838,10 @@ mod lower_tests {
                     assert!(symmetric[(i, j)].is_finite());
                     assert_eq!(symmetric[(i, j)].to_bits(), symmetric[(j, i)].to_bits());
                     if i >= j {
-                        assert_eq!(
-                            lower[(i, j)].to_bits(),
-                            symmetric[(i, j)].to_bits(),
+                        // Lower assembly may use F1/F2 kernels with different rounding.
+                        let (actual, expected) = (lower[(i, j)], symmetric[(i, j)]);
+                        assert!(
+                            (actual - expected).abs() <= 1e-13 * (1. + expected.abs()),
                             "lower mismatch at ({i},{j}), generation {generation}"
                         );
                     } else {
@@ -793,7 +865,7 @@ mod lower_tests {
             let expected = reference.solve(&rhs).unwrap();
             let product = operator(&form, &mut scaling, &actual);
             for i in 0..m {
-                assert_eq!(actual[i].to_bits(), expected[i].to_bits());
+                assert!((actual[i] - expected[i]).abs() < 1e-12 * (1. + expected[i].abs()));
                 assert!((actual[i] - known[i]).abs() < 2e-11);
                 assert!((product[i] - rhs[i]).abs() < 2e-11 * (1. + rhs[i].abs()));
             }
@@ -845,9 +917,66 @@ mod lower_tests {
             .unwrap();
         for j in 0..m {
             for i in j..m {
-                assert_eq!(lower[(i, j)].to_bits(), symmetric[(i, j)].to_bits());
+                let (actual, expected) = (lower[(i, j)], symmetric[(i, j)]);
+                assert!((actual - expected).abs() <= 1e-13 * (1. + expected.abs()));
             }
         }
+    }
+
+    #[test]
+    fn every_row_kernel_matches_reference_dense_and_sparse() {
+        let (form, mut scaling) = fixture();
+        update_scaling(&mut scaling, 3);
+        let m = form.b.len();
+        let mut reference = Matrix::zeros(m, m);
+        SparseSchur::new(&form)
+            .unwrap()
+            .assemble_blocks_into(&scaling, &mut reference)
+            .unwrap();
+        let all_rows: Vec<Vec<usize>> = (0..m).map(|j| (j..m).collect()).collect();
+        for kernel in [RowKernel::Pairs, RowKernel::Products, RowKernel::Gemm] {
+            let mut forced = SparseSchur::new(&form).unwrap();
+            for block in &mut forced.blocks {
+                block.kernels.fill(kernel);
+            }
+            assert!(forced.blocks.iter().any(|b| !b.rows.is_empty()));
+            let mut lower = Matrix::zeros(m, m);
+            forced
+                .assemble_blocks_lower_into(&scaling, &mut lower)
+                .unwrap();
+            let mut sparse =
+                crate::schur_factor::SparseSchurSolver::try_new(m, &all_rows, MAX_SCHUR_BYTES)
+                    .unwrap();
+            forced
+                .assemble_blocks_sparse_into(&scaling, &mut sparse)
+                .unwrap();
+            sparse.factorize().unwrap();
+            let dense = crate::linalg::SpdFactor::from_checked_symmetric(&reference).unwrap();
+            let rhs = Matrix::from_fn(m, 1, |i, _| i as f64 / 3. - 1.);
+            let mut from_sparse = rhs.clone();
+            sparse.solve_in_place(&mut from_sparse).unwrap();
+            let from_dense = dense.solve_matrix(&rhs).unwrap();
+            for j in 0..m {
+                for i in j..m {
+                    let (actual, expected) = (lower[(i, j)], reference[(i, j)]);
+                    assert!(
+                        (actual - expected).abs() <= 1e-13 * (1. + expected.abs()),
+                        "{kernel:?} ({i},{j}): {actual} != {expected}"
+                    );
+                }
+                let (actual, expected) = (from_sparse[(j, 0)], from_dense[(j, 0)]);
+                assert!((actual - expected).abs() <= 1e-11 * (1. + expected.abs()));
+            }
+        }
+    }
+
+    #[test]
+    fn row_kernel_choice_follows_row_density() {
+        // Few targets favour pair contraction; dense rows against many targets
+        // favour products, and the GEMM once most of W A_j W is needed.
+        assert_eq!(RowKernel::choose(76, 2, 3, 40), RowKernel::Pairs);
+        assert_eq!(RowKernel::choose(76, 80, 60, 400), RowKernel::Products);
+        assert_eq!(RowKernel::choose(76, 300, 76, 12_000), RowKernel::Gemm);
     }
 
     #[test]

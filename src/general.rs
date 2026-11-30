@@ -334,22 +334,40 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
     if native_schur {
         return run.solve_hermitian(&reduction, &cones, cfg);
     }
-    let backend =
-        if settings.block_schur && crate::block_kkt::eligible(&reduction.a, &reduction.b, &cones) {
-            KktBackend::RealSchur
-        } else {
-            KktBackend::Generic
-        };
-    if backend == KktBackend::Generic
-        && p.hermitian_blocks.is_empty()
+    let mut real_schur_fallback = None;
+    if settings.block_schur && crate::block_kkt::eligible(&reduction.a, &reduction.b, &cones) {
+        match run.real_schur_rank(&reduction, &cones, cfg.time_limit) {
+            Ok(ranked) => {
+                let mut schur_cones = cones.clone();
+                if let Some(ranked) = &ranked {
+                    schur_cones[0] = ConeSpec::Zero(ranked.zero_rows);
+                }
+                return run.attempt(
+                    ranked.as_ref().unwrap_or(&reduction),
+                    &schur_cones,
+                    cfg,
+                    KktBackend::RealSchur,
+                    false,
+                );
+            }
+            Err(error) => real_schur_fallback = Some(error.to_string()),
+        }
+    }
+    let mut out = if p.hermitian_blocks.is_empty()
         && p.blocks
             .iter()
             .enumerate()
             .any(|(i, &block)| !soc[i] && block > 1)
     {
-        return run.solve_real_psd(&reduction, &cones, cfg);
+        run.solve_real_psd(&reduction, &cones, cfg)?
+    } else {
+        run.attempt(&reduction, &cones, cfg, KktBackend::Generic, false)?
+    };
+    if let Some(reason) = real_schur_fallback {
+        out.diagnostics
+            .push(format!("Real block-Schur fallback ({reason})"));
     }
-    run.attempt(&reduction, &cones, cfg, backend, false)
+    Ok(out)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -371,6 +389,20 @@ struct SolveRun<'a> {
 }
 
 impl SolveRun<'_> {
+    /// Rows of an eligible real Gram model that share coordinates need not be
+    /// independent. Remove verified dependent rows before the Schur solve.
+    fn real_schur_rank(
+        &self,
+        reduction: &EqualityReduction,
+        cones: &[ConeSpec],
+        seconds: f64,
+    ) -> Result<Option<EqualityReduction>> {
+        match crate::block_kkt::overlapping_equality_terms(&reduction.a, cones)? {
+            None => Ok(None),
+            Some(terms) => reduction.reduce_rank(self.p, &terms, self.started, seconds),
+        }
+    }
+
     fn solve_real_psd(
         &mut self,
         reduction: &EqualityReduction,
@@ -430,7 +462,10 @@ impl SolveRun<'_> {
                 return Err(Error::new("Hermitian Schur requires zero cone offsets"));
             }
             let layout = crate::hermitian_kkt::Layout::new(&reduction.a, cones)?;
-            reduction.reduce_rank(self.p, &layout, self.started, cfg.time_limit)
+            if !layout.overlapping_equalities {
+                return Ok(None);
+            }
+            reduction.reduce_rank(self.p, &layout.f, self.started, cfg.time_limit)
         })();
         let (reason, unsuccessful) = match ranked {
             Ok(ranked) => {
