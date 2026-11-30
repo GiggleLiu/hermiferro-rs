@@ -1,6 +1,4 @@
-//! Strict canonical conic input, reversible block-PSD equality conversion,
-//! and native real/Hermitian semidefinite solvers.
-//! Numerical solvers are exposed separately; application acceptance remains external.
+#![doc = include_str!("../README.md")]
 mod affine_rows;
 pub mod block_diagonal;
 mod block_kkt;

@@ -12,7 +12,7 @@ Available as a Rust library (`hermiferro`), standalone CLI, and C ABI shared lib
 
 ## Benchmarks
 
-Single-threaded paired comparison against MOSEK 11.2.8 on Apple M2 (`aarch64-apple-darwin`, 3-round medians, matched tolerances, objective agreement `2.5e-13` to `3.2e-8`; full data in [docs/data/benchmarks.json](docs/data/benchmarks.json)):
+Single-threaded paired comparison against MOSEK 11.2.8 on Apple M2 (`aarch64-apple-darwin`, 3-round medians, matched tolerances, objective agreement `2.5e-13` to `3.2e-8`; full data in [docs/data/benchmarks.json](https://github.com/GiggleLiu/hermiferro-rs/blob/main/docs/data/benchmarks.json)):
 
 | Workload | Regime | Blocks / Equalities | hermiferro | MOSEK 11.2.8 | Speedup |
 |---|---|---|---:|---:|---:|
@@ -37,7 +37,7 @@ Requires Rust 1.98 or newer.
 cargo add hermiferro
 ```
 
-```rust
+```rust,no_run
 use hermiferro::CanonicalProblem;
 use hermiferro::general::{GeneralSettings, solve};
 
@@ -77,11 +77,12 @@ Prebuilt stripped CLI and C ABI binaries (`libhermiferro.dylib`, `libhermiferro.
 
 ## Documentation and license
 
-- [Library API](docs/api.md)
-- [Canonical input format and cone coordinates](docs/input-format.md)
-- [C ABI reference](docs/ffi.md)
-- [Optional native LAPACK requirements](docs/native-lapack.md)
-- [Release and distribution](docs/release.md)
-- [Changelog](CHANGELOG.md)
+- [API documentation (GitHub Pages)](https://giggleliu.github.io/hermiferro-rs/)
+- [Library API](https://github.com/GiggleLiu/hermiferro-rs/blob/main/docs/api.md)
+- [Canonical input format and cone coordinates](https://github.com/GiggleLiu/hermiferro-rs/blob/main/docs/input-format.md)
+- [C ABI reference](https://github.com/GiggleLiu/hermiferro-rs/blob/main/docs/ffi.md)
+- [Optional native LAPACK requirements](https://github.com/GiggleLiu/hermiferro-rs/blob/main/docs/native-lapack.md)
+- [Release and distribution](https://github.com/GiggleLiu/hermiferro-rs/blob/main/docs/release.md)
+- [Changelog](https://github.com/GiggleLiu/hermiferro-rs/blob/main/CHANGELOG.md)
 
-Licensed under [Apache-2.0](LICENSE).
+Licensed under [Apache-2.0](https://github.com/GiggleLiu/hermiferro-rs/blob/main/LICENSE).
