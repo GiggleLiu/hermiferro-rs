@@ -4,6 +4,7 @@
 
 - Accept Gram models whose equality rows share cone coordinates on the real and Hermitian block-Schur paths, instead of falling back to QDLDL. Overlapping rows are rank-checked by a shifted Gram Cholesky test, with the existing exact QR reduction as fallback. The real path no longer applies its identity-scaling diagonal shortcut when rows overlap ([#4](https://github.com/GiggleLiu/hermiferro-rs/issues/4)).
 - Choose an SDPA-style F1/F2/F3 Schur contraction kernel per equality row in the real block-Schur assembly, for both dense and sparse Schur storage.
+- Spread general (multi-coefficient) equality rows of PSD blocks of order >= 16 over `num_threads` in the dense real block-Schur assembly; previously only single-coefficient rows were threaded. The result is bitwise identical to the serial assembly.
 
 ## 0.1.1
 

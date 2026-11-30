@@ -227,7 +227,7 @@ impl SparseSchur {
     }
 
     /// Lower-triangle block assembly with optional thread-level parallelism across
-    /// disjoint singleton columns.
+    /// disjoint singleton columns and across general rows.
     pub(crate) fn assemble_blocks_lower_parallel_into(
         &self,
         scaling: &PsdBlockDiagonal,
@@ -332,13 +332,17 @@ impl SparseSchur {
                     }
                 }
             }
-            accumulate_general_rows(block, w, &mut work, |i, j, value| {
-                if i >= j {
-                    out[(i, j)] += value;
-                } else {
-                    out[(j, i)] += value;
-                }
-            });
+            if workers > 1 && block.side >= 16 && block.rows.len() >= 2 * workers {
+                accumulate_general_rows_parallel(block, w, out, workers);
+            } else {
+                accumulate_general_rows(block, w, &mut work, |i, j, value| {
+                    if i >= j {
+                        out[(i, j)] += value;
+                    } else {
+                        out[(j, i)] += value;
+                    }
+                });
+            }
         }
         for j in 0..self.m {
             crate::finite(&out.col_as_slice(j)[j..], "Schur contraction")?;
@@ -599,99 +603,164 @@ fn accumulate_general_rows(
     work: &mut GeneralRowWork,
     mut emit: impl FnMut(usize, usize, f64),
 ) {
-    let side = block.side;
-    work.slot.clear();
-    work.slot.resize(side, usize::MAX);
-    for (p, ((j, entries), touched)) in block.rows.iter().zip(&block.touched).enumerate() {
-        let kernel = block.kernels[p];
-        if kernel == RowKernel::Pairs {
-            for (i, a) in &block.singletons {
-                let value = entries.iter().map(|b| pair_contraction(a, b, w)).sum();
-                emit(*i, *j, value);
-            }
-            for (i, ai) in &block.rows[p..] {
-                let mut value = 0.0;
-                for a in ai {
-                    for b in entries {
-                        value += pair_contraction(a, b, w);
+    for p in 0..block.rows.len() {
+        accumulate_general_row(block, w, p, work, &mut emit);
+    }
+}
+
+/// Dense lower-triangle version of `accumulate_general_rows` that spreads the
+/// general rows over `workers` threads, interleaved for load balance (earlier
+/// rows have more targets). Each general row `j` owns column `j` of the lower
+/// triangle for every target `i >= j`; the few singleton targets `i < j` land in
+/// other columns and are added afterwards in row order, so the result is
+/// bitwise identical to the serial assembly.
+fn accumulate_general_rows_parallel(block: &Block, w: &Matrix, out: &mut Matrix, workers: usize) {
+    let mut per_worker: Vec<Vec<(usize, &mut [f64])>> = (0..workers).map(|_| Vec::new()).collect();
+    let mut rest = out.as_mut();
+    let mut offset = 0usize;
+    // General rows are sorted by Schur index, so their columns are disjoint.
+    for (p, (j, _)) in block.rows.iter().enumerate() {
+        let (_, right) = rest.split_at_col_mut(*j - offset);
+        let (col, tail) = right.split_at_col_mut(1);
+        let column = col
+            .col_mut(0)
+            .try_as_col_major_mut()
+            .expect("Schur matrix columns are contiguous")
+            .as_slice_mut();
+        per_worker[p % workers].push((p, column));
+        rest = tail;
+        offset = *j + 1;
+    }
+    let mut deferred: Vec<(usize, usize, f64)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = per_worker
+            .into_iter()
+            .map(|rows| {
+                scope.spawn(move || {
+                    let mut work = GeneralRowWork::default();
+                    let mut deferred = Vec::new();
+                    for (p, column) in rows {
+                        accumulate_general_row(block, w, p, &mut work, &mut |i, j, value| {
+                            if i >= j {
+                                column[i] += value;
+                            } else {
+                                deferred.push((i, j, value));
+                            }
+                        });
                     }
+                    deferred
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("Schur assembly worker panicked"))
+            .collect()
+    });
+    // Stable by source column, which restores the serial accumulation order.
+    deferred.sort_by_key(|&(_, j, _)| j);
+    for (i, j, value) in deferred {
+        out[(j, i)] += value;
+    }
+}
+
+/// Contributions of general row `p` of the block (Schur index `j`) to all
+/// singleton rows and to the general rows from `p` on.
+fn accumulate_general_row(
+    block: &Block,
+    w: &Matrix,
+    p: usize,
+    work: &mut GeneralRowWork,
+    emit: &mut impl FnMut(usize, usize, f64),
+) {
+    let side = block.side;
+    if work.slot.len() != side {
+        work.slot.clear();
+        work.slot.resize(side, usize::MAX);
+    }
+    let (j, entries) = &block.rows[p];
+    let touched = &block.touched[p];
+    let kernel = block.kernels[p];
+    if kernel == RowKernel::Pairs {
+        for (i, a) in &block.singletons {
+            let value = entries.iter().map(|b| pair_contraction(a, b, w)).sum();
+            emit(*i, *j, value);
+        }
+        for (i, ai) in &block.rows[p..] {
+            let mut value = 0.0;
+            for a in ai {
+                for b in entries {
+                    value += pair_contraction(a, b, w);
                 }
-                emit(*i, *j, value);
             }
-            continue;
+            emit(*i, *j, value);
         }
-        // V = A_j W on the touched rows T. Off-diagonal entries are symmetric.
-        let mr = touched.len();
-        for (local, &index) in touched.iter().enumerate() {
-            work.slot[index] = local;
+        return;
+    }
+    // V = A_j W on the touched rows T. Off-diagonal entries are symmetric.
+    let mr = touched.len();
+    for (local, &index) in touched.iter().enumerate() {
+        work.slot[index] = local;
+    }
+    work.vt.clear();
+    work.vt.resize(mr * side, 0.0);
+    for e in entries {
+        let row = work.slot[e.row];
+        let target = &mut work.vt[row * side..(row + 1) * side];
+        for (dst, &src) in target.iter_mut().zip(w.col_as_slice(e.col)) {
+            *dst += e.value * src;
         }
-        work.vt.clear();
-        work.vt.resize(mr * side, 0.0);
-        for e in entries {
-            let row = work.slot[e.row];
-            let target = &mut work.vt[row * side..(row + 1) * side];
-            for (dst, &src) in target.iter_mut().zip(w.col_as_slice(e.col)) {
+        if e.row != e.col {
+            let col = work.slot[e.col];
+            let target = &mut work.vt[col * side..(col + 1) * side];
+            for (dst, &src) in target.iter_mut().zip(w.col_as_slice(e.row)) {
                 *dst += e.value * src;
             }
-            if e.row != e.col {
-                let col = work.slot[e.col];
-                let target = &mut work.vt[col * side..(col + 1) * side];
-                for (dst, &src) in target.iter_mut().zip(w.col_as_slice(e.row)) {
-                    *dst += e.value * src;
-                }
+        }
+    }
+    for &index in touched {
+        work.slot[index] = usize::MAX;
+    }
+    work.u.clear();
+    work.u.resize(side * mr, 0.0);
+    if kernel == RowKernel::Gemm {
+        for (local, &index) in touched.iter().enumerate() {
+            work.u[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(index));
+        }
+        work.m.resize(side * side, 0.0);
+        triangular_matmul(
+            MatMut::from_column_major_slice_mut(&mut work.m, side, side),
+            BlockStructure::TriangularUpper,
+            Accum::Replace,
+            MatRef::from_column_major_slice(&work.u, side, mr),
+            BlockStructure::Rectangular,
+            MatRef::from_row_major_slice(&work.vt, mr, side),
+            BlockStructure::Rectangular,
+            1.0,
+            Par::Seq,
+        );
+        let m = &work.m;
+        emit_targets(block, p, *j, |r, c| m[r.min(c) + r.max(c) * side], emit);
+    } else {
+        work.vc.clear();
+        work.vc.resize(side * mr, 0.0);
+        for (local, &index) in touched.iter().enumerate() {
+            let row = &work.vt[local * side..(local + 1) * side];
+            for (c, &v) in row.iter().enumerate() {
+                work.vc[c * mr + local] = v;
+            }
+            let w_col = w.col_as_slice(index);
+            for (r, &v) in w_col.iter().enumerate() {
+                work.u[r * mr + local] = v;
             }
         }
-        for &index in touched {
-            work.slot[index] = usize::MAX;
-        }
-        work.u.clear();
-        work.u.resize(side * mr, 0.0);
-        if kernel == RowKernel::Gemm {
-            for (local, &index) in touched.iter().enumerate() {
-                work.u[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(index));
-            }
-            work.m.resize(side * side, 0.0);
-            triangular_matmul(
-                MatMut::from_column_major_slice_mut(&mut work.m, side, side),
-                BlockStructure::TriangularUpper,
-                Accum::Replace,
-                MatRef::from_column_major_slice(&work.u, side, mr),
-                BlockStructure::Rectangular,
-                MatRef::from_row_major_slice(&work.vt, mr, side),
-                BlockStructure::Rectangular,
-                1.0,
-                Par::Seq,
-            );
-            let m = &work.m;
-            emit_targets(
-                block,
-                p,
-                *j,
-                |r, c| m[r.min(c) + r.max(c) * side],
-                &mut emit,
-            );
-        } else {
-            work.vc.clear();
-            work.vc.resize(side * mr, 0.0);
-            for (local, &index) in touched.iter().enumerate() {
-                let row = &work.vt[local * side..(local + 1) * side];
-                for (c, &v) in row.iter().enumerate() {
-                    work.vc[c * mr + local] = v;
-                }
-                let w_col = w.col_as_slice(index);
-                for (r, &v) in w_col.iter().enumerate() {
-                    work.u[r * mr + local] = v;
-                }
-            }
-            let (u, vc) = (&work.u, &work.vc);
-            emit_targets(
-                block,
-                p,
-                *j,
-                |r, c| crate::linalg::dot(&u[r * mr..(r + 1) * mr], &vc[c * mr..(c + 1) * mr]),
-                &mut emit,
-            );
-        }
+        let (u, vc) = (&work.u, &work.vc);
+        emit_targets(
+            block,
+            p,
+            *j,
+            |r, c| crate::linalg::dot(&u[r * mr..(r + 1) * mr], &vc[c * mr..(c + 1) * mr]),
+            emit,
+        );
     }
 }
 
@@ -980,7 +1049,7 @@ mod lower_tests {
     }
 
     #[test]
-    fn bucketed_singletons_and_gemm_general_match_reference_serial_and_parallel() {
+    fn bucketed_singletons_and_general_rows_match_reference_serial_and_parallel() {
         let side = 20usize;
         let width = side * (side + 1) / 2;
         let svec_of = |i: usize, j: usize| {
@@ -1050,14 +1119,25 @@ mod lower_tests {
             .unwrap();
 
         let poison = f64::from_bits(0x7ff8_0000_0000_0055);
-        for threads in [1usize, 2usize] {
+        // Two or more threads split both singleton columns and general rows
+        // (each general row is a source for singletons on both sides of it).
+        let general = kernel.blocks[0].rows.len();
+        assert!(general >= 8, "fixture needs enough general rows to split");
+        let mut serial = None;
+        for threads in [1usize, 2, 3, 4] {
             let mut lower = Matrix::from_fn(m, m, |i, j| if i < j { poison } else { -123.0 });
             kernel
                 .assemble_blocks_lower_parallel_into(&scaling, &mut lower, threads)
                 .unwrap();
+            let serial = serial.get_or_insert_with(|| lower.clone());
             for j in 0..m {
                 for i in 0..m {
                     if i >= j {
+                        assert_eq!(
+                            lower[(i, j)].to_bits(),
+                            serial[(i, j)].to_bits(),
+                            "threads={threads} differs from serial at ({i},{j})"
+                        );
                         let expected = reference[(i, j)];
                         let actual = lower[(i, j)];
                         let diff = (actual - expected).abs();
