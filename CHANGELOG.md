@@ -1,20 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
-- Unify on the native pure-Rust homogeneous self-dual IPM (`src/ipm/`) as the sole default engine (`engine = "ipm"`, `block_schur = true`, `max_iterations = 200`) and retire the legacy restricted `specialized` feasible-start engine.
-- Build directly on `colmat 0.34.0` supporting `Zero`, `Nonnegative`, native `SecondOrderCone` (`soc_blocks`), real symmetric PSD, and native complex Hermitian PSD (`hermitian_blocks`) cones, Gondzio centrality correctors, compensated sparse QDLDL fallback ordered with `colmat::sparse::linalg::amd`, and checked Farkas infeasibility certificates.
-- Add factored NT congruence evaluation `H(X) = R (R^H X R) R^H`, accumulated `H(v + dv)` iterative refinement in `StructuredKkt`, sum-of-squares `tau` denominator stabilization `||W z_2||_2^2`, and a residual-preserving fallback guard in `general::solve`, resolving strict `5e-11` convergence on `pauli-chiral-24` (12 iterations, ~0.12 s) while improving accuracy and speed on Hubbard models.
-- Add native `SecondOrderCone` across `src/ipm/cones/soc.rs`, canonical JSON (`soc_blocks`), `HermitianKktBackend` (rank-1 + diagonal Schur assembly), additive Binary C ABI v2 (`hermiferro_supports_soc` and `hermiferro_solve_binary_v2`), and `NCTSSoS.Hermiferro`.
-- Unify crate, CLI, and C ABI naming under `hermiferro` (`libhermiferro`, `hermiferro_solve_binary_v2`, `HERMIFERRO_LIBRARY`), add automated 4-platform `.tar.gz` GitHub Release + `lazy = true` `Artifacts.toml` generation for `NCTSSoS.Hermiferro`, and refresh `third-party-licenses/`.
-- Optional `native-lapack` backend using Apple Accelerate `NEWLAPACK` LP64 (`dpotrf$NEWLAPACK`, `dpotrs$NEWLAPACK`, `cblas_dtrsv$NEWLAPACK`, and `zheevd_`) on macOS and LP64 OpenBLAS on GNU/Linux, with recycled lower-triangle Schur storage.
-- Optional experimental Hermitian Gram Douglas-Rachford projection engine (`experimental-projection`) with rank-revealing equality reduction, scaled Anderson acceleration, and free complex variable support.
-- Typst manual, worked tutorial, design note, status report, vector benchmark figures, and static release site builder (`make pages`).
+- Add dense Bunch-Kaufman `LBL^T` fallback (`colmat::MatRef::lblt`) when sparse QDLDL triggers dynamic regularization on small ill-conditioned KKT matrices (`dim <= 512`), fixing cross-architecture convergence on degenerate real-PSD regressions.
+- Evaluate `RealPsdCone::mul_hs` through factored congruence `R (R^T X R) R^T` for improved numerical accuracy near optimality.
+- Remove the unused `experimental-projection` engine, static site generator, vendored transitive license files, and Typst PDF build pipeline to keep the crate and CI minimal.
+- Rewrite `README.md` with key features, 10-case MOSEK 11.2.8 benchmark table, and quick start guide.
 
 ## 0.1.0
 
-First local, unpublished package of the crate.
+Initial public release of `hermiferro` on crates.io and GitHub Releases.
 
-- Rust library and `inspect`, `export`, and `solve` JSON CLI, with help/version commands.
-- Exact canonical-to-block-PSD conversion and original-coordinate solution recovery.
-- Standalone analytic fixture, runnable Rust example, tests, and interface documentation.
+- Native pure-Rust homogeneous self-dual interior-point solver (`src/ipm/`) built on `colmat 0.34.0` supporting `Zero`, `Nonnegative`, `SecondOrderCone`, real symmetric PSD, and native complex Hermitian PSD cones.
+- Matrix-free block-Schur KKT solver with factored Nesterov-Todd congruence `R (R^H X R) R^H`, Gondzio centrality correction, sparse/dense Cholesky selection, and checked original-coordinate solutions and Farkas certificates.
+- Optional `ffi` feature (JSON ABI 1 + Binary ABI v2) and optional `native-lapack` feature (macOS Accelerate `NEWLAPACK` LP64 / Linux LP64 OpenBLAS).
