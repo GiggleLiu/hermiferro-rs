@@ -712,6 +712,31 @@ fn block_schur_accepts_overlapping_supports() {
 }
 
 #[test]
+fn unverifiable_dependent_overlapping_rows_fall_back_to_qdldl() {
+    // Row 2 is m * row 0 + row 1 with a multiplier that has no small rational
+    // form, so the exact rank reduction cannot verify the dependency.
+    let m = std::f64::consts::PI / 10.;
+    let row2 = [(0, m + 1.), (2, 1.), (6, m), (8, 1.), (9, m)];
+    let rows: [(&[(usize, f64)], f64); 3] = [
+        (&[(0, 1.), (6, 1.), (9, 1.)], 2.),
+        (&[(0, 1.), (2, 1.), (8, 1.)], 3.),
+        (&row2, m * 2. + 3.),
+    ];
+    let c = vec![1., 0.3, 1., 0., 0., 1., 1., -0.2, 1., 1., 0.5];
+    let p = gram_model(vec![3, 2, -2], vec![], &rows, c);
+    let result = solve(&p, &block_settings()).unwrap();
+    assert_eq!(result.kkt_backend, "qdldl", "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.starts_with("Real block-Schur fallback (could not verify dependent")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
 fn hermitian_block_schur_accepts_overlapping_mixed_supports() {
     // Hermitian [H00, sqrt2 Re H01, sqrt2 Im H01, H11], real [Y00, sqrt2 Y01,
     // Y11] and one orthant coordinate, all shared by several rows.

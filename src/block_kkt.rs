@@ -401,6 +401,12 @@ fn is_identity_matrix(n: usize, g: &[f64]) -> bool {
 #[cfg(test)]
 type BlockKkt = StructuredKkt<BlockKktBackend>;
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the real block-Schur factory fail on this thread (fallback tests).
+    pub(crate) static FAIL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn factory_with_options(
     data: &ProblemData,
     _cones: &CompositeCone,
@@ -408,6 +414,10 @@ pub(crate) fn factory_with_options(
     max_schur_bytes: usize,
     threads: usize,
 ) -> std::result::Result<Box<dyn KktSolver>, String> {
+    #[cfg(test)]
+    if FAIL_SETUP.with(std::cell::Cell::get) {
+        return Err("injected block Schur setup failure".into());
+    }
     let backend = BlockKktBackend::new_with_options(data, max_schur_bytes, threads)
         .map_err(|e| e.to_string())?;
     let solver = StructuredKkt::new(backend).map_err(|e| e.to_string())?;
