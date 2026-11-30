@@ -42,9 +42,13 @@ struct Block {
     singletons: Vec<(usize, Entry)>,
     sing_buckets: Vec<ColBucket>,
     // Per general row: distinct matrix indices of its entries and the
-    // contraction kernel chosen for it.
+    // contraction kernel chosen for it by estimated cost (sparse storage).
     touched: Vec<Vec<usize>>,
     kernels: Vec<RowKernel>,
+    // Kernel for every general row on dense storage: one triangular GEMM per
+    // row once the block is large enough, which measured faster than the
+    // per-row choice there (the cost model only pays off on sparse storage).
+    dense_kernel: RowKernel,
 }
 
 /// Contraction kernel for one general row `j` of a block, after the F1/F2/F3
@@ -67,6 +71,9 @@ const GEMM_FLOP_COST: f64 = 0.25;
 
 /// Blocks below this order always use pair contraction.
 const SMALL_BLOCK_SIDE: usize = 16;
+
+/// Dense storage uses the per-row GEMM once a block has this many rows.
+const DENSE_GEMM_MIN_ROWS: usize = 32;
 
 impl RowKernel {
     /// Estimated multiply-adds for a row with `nnz` entries over `touched`
@@ -189,8 +196,16 @@ impl SparseSchur {
                             kernel
                         })
                         .collect();
+                    let dense_kernel = if side >= SMALL_BLOCK_SIDE
+                        && singletons.len() + general.len() >= DENSE_GEMM_MIN_ROWS
+                    {
+                        RowKernel::Gemm
+                    } else {
+                        RowKernel::Pairs
+                    };
                     Block {
                         side,
+                        dense_kernel,
                         rows: general,
                         singletons,
                         sing_buckets,
@@ -344,7 +359,7 @@ impl SparseSchur {
                 accumulate_general_rows_parallel(block, w, out, workers);
             } else {
                 for p in 0..block.rows.len() {
-                    general_row_values(block, w, p, &mut work);
+                    general_row_values(block, w, p, block.dense_kernel, &mut work);
                     scatter_dense(block, p, &work.vals, out);
                 }
             }
@@ -417,7 +432,7 @@ impl SparseSchur {
                 });
             }
             for (p, (j, _)) in block.rows.iter().enumerate() {
-                general_row_values(block, w, p, &mut work);
+                general_row_values(block, w, p, block.kernels[p], &mut work);
                 for (i, &value) in row_targets(block, p).zip(&work.vals) {
                     sparse.add_entry(i, *j, value)?;
                 }
@@ -662,7 +677,7 @@ fn accumulate_general_rows_parallel(block: &Block, w: &Matrix, out: &mut Matrix,
                     let mut work = GeneralRowWork::default();
                     let mut deferred = Vec::new();
                     for (p, column) in rows {
-                        general_row_values(block, w, p, &mut work);
+                        general_row_values(block, w, p, block.dense_kernel, &mut work);
                         let j = block.rows[p].0;
                         for (i, &value) in row_targets(block, p).zip(&work.vals) {
                             if i >= j {
@@ -689,12 +704,17 @@ fn accumulate_general_rows_parallel(block: &Block, w: &Matrix, out: &mut Matrix,
 }
 
 /// Fill `work.vals` with the contributions of general row `p` of the block to
-/// its `row_targets`, using the kernel chosen for that row.
-fn general_row_values(block: &Block, w: &Matrix, p: usize, work: &mut GeneralRowWork) {
+/// its `row_targets`, using `kernel`.
+fn general_row_values(
+    block: &Block,
+    w: &Matrix,
+    p: usize,
+    kernel: RowKernel,
+    work: &mut GeneralRowWork,
+) {
     let side = block.side;
     let entries = &block.rows[p].1;
     let touched = &block.touched[p];
-    let kernel = block.kernels[p];
     work.vals.clear();
     if kernel == RowKernel::Pairs {
         work.vals.extend(block.singletons.iter().map(|(_, a)| {
@@ -1027,6 +1047,7 @@ mod lower_tests {
             let mut forced = SparseSchur::new(&form).unwrap();
             for block in &mut forced.blocks {
                 block.kernels.fill(kernel);
+                block.dense_kernel = kernel;
             }
             assert!(forced.blocks.iter().any(|b| !b.rows.is_empty()));
             let mut lower = Matrix::zeros(m, m);
