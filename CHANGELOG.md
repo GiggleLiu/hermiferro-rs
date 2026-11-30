@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Accept Gram models whose equality rows share cone coordinates on the real and Hermitian block-Schur paths, instead of falling back to QDLDL. Overlapping rows are rank-checked by a shifted Gram Cholesky test, with the existing exact QR reduction as fallback. The real path no longer applies its identity-scaling diagonal shortcut when rows overlap ([#4](https://github.com/GiggleLiu/hermiferro-rs/issues/4)).
+- Choose an SDPA-style F1/F2/F3 Schur contraction kernel per equality row when the real block-Schur path assembles into sparse Schur storage (previously pair contraction only). Dense storage keeps the per-row triangular GEMM for blocks of order at least 16, which measured faster there.
+- Spread general (multi-coefficient) equality rows of PSD blocks of order >= 16 over `num_threads` in the dense real block-Schur assembly; previously only single-coefficient rows were threaded. The result is bitwise identical to the serial assembly.
+
 ## 0.1.1
 
 - Add dense Bunch-Kaufman `LBL^T` fallback (`colmat::MatRef::lblt`) when sparse QDLDL triggers dynamic regularization on small ill-conditioned KKT matrices (`dim <= 512`), fixing cross-architecture convergence on degenerate real-PSD regressions.
