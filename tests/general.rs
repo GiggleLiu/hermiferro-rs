@@ -737,6 +737,58 @@ fn unverifiable_dependent_overlapping_rows_fall_back_to_qdldl() {
 }
 
 #[test]
+fn badly_scaled_overlapping_rows_keep_the_qr_conditioning_guard() {
+    // Row 1 is scaled by 1e-9. Row scaling alone would make these rows look
+    // well conditioned; the unscaled rank checks must still reject them.
+    let rows: [(&[(usize, f64)], f64); 2] = [
+        (&[(0, 1.), (6, 1.), (9, 1.)], 2.),
+        (&[(0, 1e-9), (2, 1e-9), (8, 1e-9)], 3e-9),
+    ];
+    let c = vec![1., 0.3, 1., 0., 0., 1., 1., -0.2, 1., 1., 0.5];
+    let p = gram_model(vec![3, 2, -2], vec![], &rows, c);
+    let result = solve(&p, &block_settings()).unwrap();
+    assert_eq!(result.kkt_backend, "qdldl", "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d
+                == "Real block-Schur fallback (equality QR found an ill-conditioned row basis)"),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn rank_check_time_counts_against_the_time_limit() {
+    let rows: [(&[(usize, f64)], f64); 2] = [
+        (&[(0, 1.), (6, 1.), (9, 1.)], 2.),
+        (&[(0, 1.), (2, 1.), (8, 1.)], 3.),
+    ];
+    let c = vec![1., 0.3, 1., 0., 0., 1., 1., -0.2, 1., 1., 0.5];
+    let p = gram_model(vec![3, 2, -2], vec![], &rows, c);
+    let settings = GeneralSettings {
+        seconds: 1e-9,
+        ..block_settings()
+    };
+    // The rank check exhausts the budget, so the fallback must not start a
+    // fresh IPM, which would return a point after hitting its own limit.
+    let result = solve(&p, &settings).unwrap();
+    assert_eq!(result.status, "time_limit", "{result:?}");
+    assert_eq!(result.solution_kind, "none", "{result:?}");
+    assert_eq!(result.iterations, 0);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d
+                == "Real block-Schur fallback (equality rank reduction reached the time limit)"),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
 fn hermitian_block_schur_accepts_overlapping_mixed_supports() {
     // Hermitian [H00, sqrt2 Re H01, sqrt2 Im H01, H11], real [Y00, sqrt2 Y01,
     // Y11] and one orthant coordinate, all shared by several rows.

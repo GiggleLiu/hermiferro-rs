@@ -324,6 +324,7 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
         started,
         requested_tolerance: tol,
         native_schur_requested: native_schur,
+        charge_elapsed: false,
         block_schur_bytes: settings
             .block_schur_bytes
             .unwrap_or(crate::schur::MAX_SCHUR_BYTES),
@@ -418,6 +419,9 @@ struct SolveRun<'a> {
     started: Instant,
     requested_tolerance: f64,
     native_schur_requested: bool,
+    // Charge time already spent (e.g. equality rank reduction) to the time
+    // limit of every later IPM attempt.
+    charge_elapsed: bool,
     block_schur_bytes: usize,
     num_threads: usize,
     iterations: u32,
@@ -430,17 +434,20 @@ impl SolveRun<'_> {
     /// Returns whether rows overlap, and the reduction without dependent rows
     /// when any were removed.
     fn real_schur_rank(
-        &self,
+        &mut self,
         reduction: &EqualityReduction,
         cones: &[ConeSpec],
         seconds: f64,
     ) -> Result<(bool, Option<EqualityReduction>)> {
         match crate::block_kkt::overlapping_equality_terms(&reduction.a, cones)? {
             None => Ok((false, None)),
-            Some(terms) => Ok((
-                true,
-                reduction.reduce_rank(self.p, &terms, self.started, seconds)?,
-            )),
+            Some(terms) => {
+                self.charge_elapsed = true;
+                Ok((
+                    true,
+                    reduction.reduce_rank(self.p, &terms, self.started, seconds)?,
+                ))
+            }
         }
     }
 
@@ -604,7 +611,8 @@ impl SolveRun<'_> {
         let optimizer_tolerance = cfg.tol_feas;
         let started = self.started;
         cfg.max_iter -= self.iterations;
-        let enforce_wall_time = self.native_schur_requested || real_psd_retry;
+        let enforce_wall_time =
+            self.native_schur_requested || real_psd_retry || self.charge_elapsed;
         if enforce_wall_time {
             cfg.time_limit -= started.elapsed().as_secs_f64();
             if cfg.time_limit <= 0.0 {

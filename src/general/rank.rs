@@ -108,12 +108,15 @@ impl EqualityReduction {
         Ok(Some(Self::from_kept_equalities(p, independent)))
     }
 
-    /// Shows full row rank of one component from its Jacobi-scaled Gram
-    /// matrix `E E'` before trying the larger column-pivoted QR, whose
-    /// transpose copy grows with the number of columns. A successful Cholesky
-    /// factorization of the shifted Gram matrix bounds its smallest eigenvalue
-    /// away from zero, far above the QR rank threshold. `false` means only
-    /// that this cheap test is inconclusive.
+    /// Shows full row rank of one component from its Gram matrix `G = E E'`
+    /// before trying the larger column-pivoted QR, whose transpose copy grows
+    /// with the number of columns. Cholesky of `G - GRAM_SHIFT * max(diag G) I`
+    /// succeeds only if `sigma_min(E) > 1e-4 * max row norm`. The test is not
+    /// row-scaled on purpose: since `|R_rr| >= sigma_min(E)` and
+    /// `|R_00| <= sqrt(width) * max row norm`, an accepted component also
+    /// passes the QR rank and conditioning checks, so this shortcut never
+    /// accepts rows that QR would reject. `false` means only that this cheap
+    /// test is inconclusive.
     fn well_conditioned_rows(
         &self,
         columns: &[&[Coefficient]],
@@ -142,15 +145,13 @@ impl EqualityReduction {
                 }
             }
         }
-        let scale: Vec<f64> = (0..width).map(|i| gram[(i, i)].sqrt().recip()).collect();
-        if scale.iter().any(|s| !s.is_finite()) {
+        let largest = (0..width).map(|i| gram[(i, i)]).fold(0.0, f64::max);
+        let shift = GRAM_SHIFT * largest;
+        if !shift.is_finite() || shift <= 0.0 {
             return false;
         }
         for j in 0..width {
-            for i in 0..width {
-                gram[(i, j)] *= scale[i] * scale[j];
-            }
-            gram[(j, j)] -= GRAM_SHIFT;
+            gram[(j, j)] -= shift;
         }
         crate::linalg::SpdFactor::from_checked_symmetric_owned(gram).is_ok()
     }
