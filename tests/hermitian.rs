@@ -329,3 +329,69 @@ fn frozen_nctssos_pauli_model_converges_at_strict_5e11_tolerance() {
         assert!(error <= TOLERANCE, "{result:?}");
     }
 }
+
+#[test]
+fn dense_and_sparse_hermitian_solutions_agree_across_thread_budgets() {
+    use hermiferro::general::{GeneralSettings, solve};
+    // Each Hermitian block has its first off-diagonal fixed to 3 + 4i.
+    // Its minimum trace is 10. Disjoint block supports give a sparse Schur graph.
+    for (count, side) in [(8, 8), (64, 4)] {
+        let area = side * side;
+        let eq = 2 * count;
+        let width = area * count;
+        let mut document = trace_model();
+        let mut rows = Vec::new();
+        let mut cols = Vec::new();
+        let mut values = Vec::new();
+        let mut b = vec![0.0; eq + width];
+        let mut c = vec![0.0; width];
+        for i in 0..count {
+            for (j, component) in [3.0, 4.0].into_iter().enumerate() {
+                rows.push(2 * i + j);
+                cols.push(area * i + 1 + j);
+                values.push(1.0);
+                b[2 * i + j] = component * std::f64::consts::SQRT_2;
+            }
+            for j in 1..=side {
+                c[area * i + j * j - 1] = 1.0;
+            }
+        }
+        for k in 0..width {
+            rows.push(eq + k);
+            cols.push(k);
+            values.push(-1.0);
+        }
+        document["A"] = json!({"shape":[eq+width,width],"row":rows,"col":cols,"value":values});
+        document["blocks"] = json!(vec![side; count]);
+        document["hermitian_blocks"] = json!((0..count).collect::<Vec<_>>());
+        document["b"] = json!(b);
+        document["c"] = json!(c);
+        document["zero_rows"] = json!(eq);
+        let p = CanonicalProblem::from_json(&document.to_string()).unwrap();
+        let mut results = Vec::new();
+        for num_threads in [1, 4] {
+            let s = solve(
+                &p,
+                &GeneralSettings {
+                    tolerance: 1e-8,
+                    num_threads,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(s.status, "solved");
+            assert_eq!(s.kkt_backend, "block-schur");
+            assert_eq!(
+                s.schur_backend.as_deref().unwrap().starts_with("sparse-"),
+                count == 64
+            );
+            assert!(
+                (s.primal_objective.unwrap() - 10.0 * count as f64).abs() <= 1e-6 * count as f64
+            );
+            results.push(s.x);
+        }
+        for (a, b) in results[0].iter().zip(&results[1]) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+}

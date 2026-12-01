@@ -28,13 +28,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `seconds` | `30.0` | Positive finite elapsed-time limit, checked between iterations |
 | `chordal_decomposition` | `false` | Reserved; setting `true` is rejected (decompose term sparsity upstream) |
 | `block_schur` | `true` | Use unified block-Schur KKT for eligible Gram models (falls back to QDLDL automatically) |
-| `num_threads` | `1` | Positive outer block-Schur thread count |
+| `num_threads` | `1` | Positive CPU thread budget for Schur, equality QR, and PSD kernels |
 | `block_schur_bytes` | `None` | Optional byte cap on dense Schur storage (defaults to 512 MiB) |
 | `verbose` | `false` | Print per-iteration IPM progress table to stderr |
 
 The CLI uses exit 0 for normal JSON output, including limit and certificate results; callers must inspect `status` and `solution_kind`. Help and version also exit 0. Errors print `hermiferro: ...` to stderr and exit 1. `inspect` validates all supplied files before writing any stdout; `export` requires exactly one file. Solver options require explicit values.
 
-The portable build is sequential `colmat 0.34.0`. Native callers should set their library's thread environment before process startup. Time and Schur limits are not hard process bounds. Callers needing strict resource enforcement should supervise the process externally.
+The portable build uses scoped colmat thread teams for large matrix operations and distributes independent PSD blocks across CPU workers. Small operations run serially. Low-level callers can pass a positive budget to `IpmSolver::new_with_threads`. The existing `IpmSolver::new` uses one thread. Native callers should set their library's thread environment before process startup. Time and Schur limits are not hard process bounds. Callers needing strict resource enforcement should supervise the process externally.
 
 Feature `ffi` adds a versioned [JSON and Binary C ABI](ffi.md). The `NCTSSoS.Hermiferro` Julia/MathOptInterface submodule in [NCTSSoS.jl](https://github.com/QuantumSOS/NCTSSoS.jl) calls that ABI directly in process.
 

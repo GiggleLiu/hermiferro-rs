@@ -13,6 +13,7 @@ impl EqualityReduction {
         layout: &Layout,
         started: Instant,
         seconds: f64,
+        threads: usize,
     ) -> Result<Option<Self>> {
         if !layout.overlapping_equalities {
             return Ok(None);
@@ -48,7 +49,9 @@ impl EqualityReduction {
                     transpose[(i, local_row[row])] = value;
                 }
             }
-            let qr = transpose.col_piv_qr(colmat::Par::Seq);
+            let qr = crate::parallel::with_par(threads, height.min(width) >= 128, |par| {
+                transpose.col_piv_qr(par)
+            });
             drop(transpose);
             let upper = qr.thin_R();
             let rank = affine_rows::qr_rank(upper, height, width);

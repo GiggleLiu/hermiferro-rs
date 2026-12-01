@@ -136,23 +136,6 @@ pub(crate) fn check_openblas_lp64() -> Result<()> {
     }
 }
 
-/// Called only after the public constructor or the Schur assembler has
-/// validated symmetry and finite input.
-pub(crate) fn factor_lower(a: &Matrix) -> Result<Matrix> {
-    factor_lower_owned(a.clone())
-}
-
-/// Consume a checked matrix so callers can reuse its allocation.
-/// Zeros the strict upper triangle to satisfy the read-only `lower()` contract.
-pub(crate) fn factor_lower_owned(factor: Matrix) -> Result<Matrix> {
-    let mut factor = factor_lower_owned_unzeroed(factor)?;
-    let n = factor.nrows();
-    for j in 1..n {
-        factor.col_as_slice_mut(j)[..j].fill(0.0);
-    }
-    Ok(factor)
-}
-
 /// Factor only the lower triangle in place without touching the upper triangle.
 /// Only for internal triangular solves that strictly read the lower triangle.
 pub(crate) fn factor_lower_owned_unzeroed(mut factor: Matrix) -> Result<Matrix> {
@@ -335,7 +318,7 @@ mod tests {
         for n in [1, 3, 7, 8, 9, 17] {
             let a = Matrix::from_fn(n, n, |i, j| if i == j { n as f64 + 1.0 } else { 0.25 });
             let original = a.clone();
-            let l = factor_lower(&a).unwrap();
+            let l = crate::linalg::SpdFactor::new(&a).unwrap().into_matrix();
             let recovered = &l * l.as_ref().transpose();
             for j in 0..n {
                 for i in 0..n {

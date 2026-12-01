@@ -244,7 +244,11 @@ struct PhaseEntry {
 
 enum SchurTarget<'a> {
     Dense(&'a mut Matrix),
-    Sparse(&'a mut SparseSchurSolver),
+    Sparse(crate::schur_factor::SparseColumns<'a>),
+    Columns {
+        first: usize,
+        columns: MatMut<'a, f64>,
+    },
 }
 
 impl SchurTarget<'_> {
@@ -253,14 +257,24 @@ impl SchurTarget<'_> {
         match self {
             Self::Dense(matrix) => f(matrix.col_as_slice_mut(col)),
             Self::Sparse(sparse) => sparse.with_col(col, f),
+            Self::Columns { first, columns } => {
+                if let Some(j) = col.checked_sub(*first).filter(|&j| j < columns.ncols()) {
+                    f(columns
+                        .as_mut()
+                        .col_mut(j)
+                        .try_as_col_major_mut()
+                        .unwrap()
+                        .as_slice_mut());
+                }
+            }
         }
     }
 
     #[inline]
     fn add_diag(&mut self, row: usize, value: f64) {
         match self {
-            Self::Dense(matrix) => matrix[(row, row)] += value,
-            Self::Sparse(sparse) => sparse.add_diag(row, value),
+            Self::Sparse(panel) => panel.add_diag(row, value),
+            _ => self.with_col(row, |column| column[row] += value),
         }
     }
 }
@@ -925,15 +939,15 @@ impl PsdBlock {
         }
         let num_rows = plan.rows.len();
         for q in 0..num_rows {
-            y.fill(0.0);
-            for k in plan.offsets[q]..plan.offsets[q + 1] {
-                let coef = plan.coefs[k];
-                let h_col = &h[plan.local_idx[k] * d..(plan.local_idx[k] + 1) * d];
-                for (yi, &hi) in y.iter_mut().zip(h_col) {
-                    *yi += coef * hi;
-                }
-            }
             target.with_col(plan.rows[q], |column| {
+                y.fill(0.0);
+                for k in plan.offsets[q]..plan.offsets[q + 1] {
+                    let coef = plan.coefs[k];
+                    let h_col = &h[plan.local_idx[k] * d..(plan.local_idx[k] + 1) * d];
+                    for (yi, &hi) in y.iter_mut().zip(h_col) {
+                        *yi += coef * hi;
+                    }
+                }
                 for p in q..num_rows {
                     let mut acc = 0.0;
                     for k in plan.offsets[p]..plan.offsets[p + 1] {
@@ -1407,14 +1421,12 @@ enum BlockScaling {
 
 struct Scaling {
     blocks: Vec<BlockScaling>,
-    workspace: PsdWorkspace,
+    workspaces: Vec<(usize, PsdWorkspace)>,
     schur_work: SchurWork,
-    thread_schurs: Vec<Matrix>,
 }
 
 impl Scaling {
-    fn new(layout: &Layout) -> Result<Self> {
-        let mut area = 0;
+    fn new(layout: &Layout, threads: usize) -> Result<Self> {
         let mut blocks = Vec::with_capacity(layout.blocks.len());
         let mut remaining = &layout.f[..];
         for spec in &layout.blocks {
@@ -1429,7 +1441,6 @@ impl Scaling {
                         spec,
                         terms,
                     )?;
-                    area = area.max(psd.g.len());
                     BlockScaling::Psd(psd)
                 }
                 BlockKind::Orthant => BlockScaling::Orthant {
@@ -1440,12 +1451,46 @@ impl Scaling {
             };
             blocks.push(block);
         }
-        let workspace = PsdWorkspace::new(area);
+        let mut groups = if threads > 1 {
+            crate::parallel::block_groups(
+                blocks.iter().map(|block| match block {
+                    BlockScaling::Psd(p) if p.side > 1 => p.side.saturating_pow(3),
+                    _ => 0,
+                }),
+                threads,
+            )
+        } else {
+            Vec::new()
+        };
+        let inner_threads = if groups.is_empty() {
+            groups.push(blocks.len());
+            threads
+        } else {
+            1
+        };
+        let mut first = 0;
+        let workspaces = groups
+            .into_iter()
+            .map(|count| {
+                let end = first + count;
+                let area = blocks[first..end]
+                    .iter()
+                    .filter_map(|b| match b {
+                        BlockScaling::Psd(p) => Some(p.g.len()),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                first = end;
+                let mut workspace = PsdWorkspace::new(area);
+                workspace.threads = inner_threads;
+                (count, workspace)
+            })
+            .collect();
         Ok(Self {
             blocks,
-            workspace,
+            workspaces,
             schur_work: SchurWork::default(),
-            thread_schurs: Vec::new(),
         })
     }
 
@@ -1539,6 +1584,22 @@ impl Scaling {
         for j in 0..eq {
             schur.col_as_slice_mut(j)[j..].fill(0.0);
         }
+        // At exact identity NT scaling the Schur matrix is F F^T. The
+        // coefficients are grouped by input column, including overlapping
+        // equality rows, so each column contributes a sparse outer product.
+        if eq >= 32 && self.is_identity() {
+            for terms in layout.f.chunk_by(|a, b| a.column == b.column) {
+                for (q, a) in terms.iter().enumerate() {
+                    for b in &terms[q..] {
+                        schur[(a.row.max(b.row), a.row.min(b.row))] += a.value * b.value;
+                    }
+                }
+            }
+            for j in 0..eq {
+                finite(&schur.col_as_slice(j)[j..], "Hermitian Schur matrix")?;
+            }
+            return Ok(());
+        }
         let workers = threads.max(1);
         let has_matrix_space = self.blocks.iter().any(|b| {
             matches!(
@@ -1549,61 +1610,15 @@ impl Scaling {
                 })
             )
         });
-        let multi_block_bytes = eq
-            .saturating_mul(eq)
-            .saturating_mul(size_of::<f64>())
-            .saturating_mul(workers.saturating_sub(1));
-        if workers > 1
-            && !has_matrix_space
-            && self.blocks.len() >= 4
-            && multi_block_bytes <= 256 * 1024 * 1024
-        {
-            let extra = workers - 1;
-            if self.thread_schurs.len() < extra {
-                self.thread_schurs
-                    .resize_with(extra, || Matrix::zeros(eq, eq));
-            }
-            for buf in &mut self.thread_schurs[..extra] {
-                for j in 0..eq {
-                    buf.col_as_slice_mut(j)[j..].fill(0.0);
+        if workers > 1 && !has_matrix_space && self.blocks.len() >= 4 && eq >= 128 {
+            crate::parallel::dense_columns(schur, workers, |first, columns| {
+                let mut work = SchurWork::default();
+                let mut target = SchurTarget::Columns { first, columns };
+                for (block, spec) in self.blocks.iter().zip(&layout.blocks) {
+                    Self::accumulate_block(block, spec, &mut work, &mut target);
                 }
-            }
-            let blocks = &self.blocks;
-            let specs = &layout.blocks;
-            let extra_bufs = &mut self.thread_schurs[..extra];
-            std::thread::scope(|scope| {
-                let mut rest_bufs: &mut [Matrix] = extra_bufs;
-                for worker in 1..workers {
-                    let (first, tail) = rest_bufs.split_first_mut().unwrap();
-                    rest_bufs = tail;
-                    scope.spawn(move || {
-                        let mut local_work = SchurWork::default();
-                        let mut target = SchurTarget::Dense(first);
-                        for idx in (worker..blocks.len()).step_by(workers) {
-                            Self::accumulate_block(
-                                &blocks[idx],
-                                &specs[idx],
-                                &mut local_work,
-                                &mut target,
-                            );
-                        }
-                    });
-                }
-                let mut local_work = SchurWork::default();
-                let mut target = SchurTarget::Dense(schur);
-                for idx in (0..blocks.len()).step_by(workers) {
-                    Self::accumulate_block(&blocks[idx], &specs[idx], &mut local_work, &mut target);
-                }
-            });
-            for buf in &self.thread_schurs[..extra] {
-                for j in 0..eq {
-                    let dst = &mut schur.col_as_slice_mut(j)[j..];
-                    let src = &buf.col_as_slice(j)[j..];
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d += s;
-                    }
-                }
-            }
+                Ok(())
+            })?;
         } else {
             for (block, spec) in self.blocks.iter().zip(&layout.blocks) {
                 match block {
@@ -1629,12 +1644,14 @@ impl Scaling {
     }
 
     fn assemble_sparse(&mut self, layout: &Layout, sparse: &mut SparseSchurSolver) -> Result<()> {
-        sparse.clear_values();
-        let mut target = SchurTarget::Sparse(sparse);
-        for (block, spec) in self.blocks.iter().zip(&layout.blocks) {
-            Self::accumulate_block(block, spec, &mut self.schur_work, &mut target);
-        }
-        Ok(())
+        sparse.assemble(|panel| {
+            let mut work = SchurWork::default();
+            let mut target = SchurTarget::Sparse(panel);
+            for (block, spec) in self.blocks.iter().zip(&layout.blocks) {
+                Self::accumulate_block(block, spec, &mut work, &mut target);
+            }
+            Ok(())
+        })
     }
 
     #[inline]
@@ -1658,26 +1675,77 @@ impl Scaling {
         }
     }
 
+    fn is_identity(&self) -> bool {
+        self.blocks.iter().all(|block| match block {
+            BlockScaling::Psd(p) => {
+                let identity = |matrix: &[Complex64]| {
+                    matrix.chunks_exact(p.side).enumerate().all(|(j, column)| {
+                        column
+                            .iter()
+                            .enumerate()
+                            .all(|(i, v)| v.im == 0.0 && v.re == f64::from(i == j))
+                    })
+                };
+                identity(&p.g) && (!p.has_r || identity(&p.r))
+            }
+            BlockScaling::Orthant { scaling, .. } => scaling.iter().all(|&v| v == 1.0),
+            BlockScaling::Soc(_) => false,
+        })
+    }
+
     fn apply(&mut self, layout: &Layout, x: &[f64], out: &mut [f64]) -> Result<()> {
         finite(x, "Hermitian Schur congruence input")?;
-        for (block, spec) in self.blocks.iter().zip(&layout.blocks) {
-            let x = &x[spec.range.clone()];
-            let out = &mut out[spec.range.clone()];
-            match block {
-                BlockScaling::Psd(block) => self.workspace.apply(block, x, out)?,
-                BlockScaling::Orthant { scaling, .. } => {
-                    for ((y, &v), &h) in out.iter_mut().zip(x).zip(scaling.iter()) {
-                        *y = h * v;
+        if self.is_identity() {
+            out.copy_from_slice(x);
+            return Ok(());
+        }
+        let apply_group = |work: &mut PsdWorkspace,
+                           blocks: &[BlockScaling],
+                           specs: &[BlockSpec],
+                           mut output: &mut [f64]| {
+            for (block, spec) in blocks.iter().zip(specs) {
+                let input = &x[spec.range.clone()];
+                let dst = output.split_off_mut(..input.len()).unwrap();
+                match block {
+                    BlockScaling::Psd(p) => work.apply(p, input, dst)?,
+                    BlockScaling::Orthant { scaling, .. } => {
+                        for ((y, &v), &h) in dst.iter_mut().zip(input).zip(scaling) {
+                            *y = h * v;
+                        }
                     }
+                    BlockScaling::Soc(soc) => soc.apply(input, dst),
                 }
-                BlockScaling::Soc(soc) => soc.apply(x, out),
             }
+            Ok(())
+        };
+        if let [(_, work)] = self.workspaces.as_mut_slice() {
+            apply_group(work, &self.blocks, &layout.blocks, out)?;
+        } else {
+            std::thread::scope(|scope| -> Result<()> {
+                let mut first = 0;
+                let mut rest = &mut *out;
+                let mut jobs = Vec::with_capacity(self.workspaces.len());
+                for (count, work) in &mut self.workspaces {
+                    let end = first + *count;
+                    let specs = &layout.blocks[first..end];
+                    let blocks = &self.blocks[first..end];
+                    let width = specs[*count - 1].range.end - specs[0].range.start;
+                    let dst = rest.split_off_mut(..width).unwrap();
+                    jobs.push(scope.spawn(move || apply_group(work, blocks, specs, dst)));
+                    first = end;
+                }
+                for job in jobs {
+                    job.join().unwrap()?;
+                }
+                Ok(())
+            })?;
         }
         finite(out, "Hermitian Schur congruence output")
     }
 }
 
 struct PsdWorkspace {
+    threads: usize,
     x: Vec<Complex64>,
     gx: Vec<Complex64>,
     gxg: Vec<Complex64>,
@@ -1687,6 +1755,7 @@ impl PsdWorkspace {
     fn new(area: usize) -> Self {
         let matrix = || vec![Complex64::default(); area];
         Self {
+            threads: 1,
             x: matrix(),
             gx: matrix(),
             gxg: matrix(),
@@ -1694,6 +1763,7 @@ impl PsdWorkspace {
     }
 
     fn congruence(
+        mut par: Par<'_>,
         n: usize,
         g: &[Complex64],
         x: &[Complex64],
@@ -1711,12 +1781,20 @@ impl PsdWorkspace {
         let mut gx = MatMut::from_column_major_slice_mut(&mut gx[..area], n, n);
         let mut gxg = MatMut::from_column_major_slice_mut(&mut gxg[..area], n, n);
         let one = Complex64::new(1.0, 0.0);
-        matmul(gx.as_mut(), Accum::Replace, g, x, one, Par::Seq);
-        matmul(gxg.as_mut(), Accum::Replace, gx.as_ref(), g, one, Par::Seq);
+        matmul(gx.as_mut(), Accum::Replace, g, x, one, par.reborrow());
+        matmul(
+            gxg.as_mut(),
+            Accum::Replace,
+            gx.as_ref(),
+            g,
+            one,
+            par.reborrow(),
+        );
         Ok(())
     }
 
     fn congruence_factored(
+        mut par: Par<'_>,
         n: usize,
         r: &[Complex64],
         x: &mut [Complex64],
@@ -1743,13 +1821,20 @@ impl PsdWorkspace {
                 r_ref.adjoint(),
                 x_ref,
                 one,
-                Par::Seq,
+                par.reborrow(),
             );
         }
         {
             let gx_ref = MatRef::from_column_major_slice(&gx[..area], n, n);
             let mut x_mut = MatMut::from_column_major_slice_mut(&mut x[..area], n, n);
-            matmul(x_mut.as_mut(), Accum::Replace, gx_ref, r_ref, one, Par::Seq);
+            matmul(
+                x_mut.as_mut(),
+                Accum::Replace,
+                gx_ref,
+                r_ref,
+                one,
+                par.reborrow(),
+            );
         }
         // Symmetrize T = R^H X R before applying R T R^H.
         for j in 0..n {
@@ -1764,7 +1849,14 @@ impl PsdWorkspace {
         {
             let t_ref = MatRef::from_column_major_slice(&x[..area], n, n);
             let mut gx_mut = MatMut::from_column_major_slice_mut(&mut gx[..area], n, n);
-            matmul(gx_mut.as_mut(), Accum::Replace, r_ref, t_ref, one, Par::Seq);
+            matmul(
+                gx_mut.as_mut(),
+                Accum::Replace,
+                r_ref,
+                t_ref,
+                one,
+                par.reborrow(),
+            );
         }
         {
             let gx_ref = MatRef::from_column_major_slice(&gx[..area], n, n);
@@ -1775,7 +1867,7 @@ impl PsdWorkspace {
                 gx_ref,
                 r_ref.adjoint(),
                 one,
-                Par::Seq,
+                par.reborrow(),
             );
         }
         Ok(())
@@ -1797,11 +1889,13 @@ impl PsdWorkspace {
         for (&coordinate, &value) in block.coordinates.iter().zip(input) {
             coordinate.write(n, x, value);
         }
-        if block.has_r {
-            Self::congruence_factored(n, &block.r, x, gx, gxg)?;
-        } else {
-            Self::congruence(n, &block.g, x, gx, gxg)?;
-        }
+        crate::parallel::with_psd_par(self.threads, n, |par| {
+            if block.has_r {
+                Self::congruence_factored(par, n, &block.r, x, gx, gxg)
+            } else {
+                Self::congruence(par, n, &block.g, x, gx, gxg)
+            }
+        })?;
         for (&coordinate, target) in block.coordinates.iter().zip(out) {
             let (i, j) = coordinate.indices();
             let symmetric = 0.5 * gxg[i + j * n] + 0.5 * gxg[j + i * n].conj();
@@ -1842,7 +1936,7 @@ impl HermitianKktBackend {
         let (n, eq) = (layout.n, layout.eq);
         n.checked_add(data.a.m)
             .ok_or_else(|| Error::new("Hermitian Schur system dimension overflow"))?;
-        let scaling = Scaling::new(&layout)?;
+        let scaling = Scaling::new(&layout, threads)?;
         let dense_bytes = crate::schur::required_bytes(eq)?;
         let dense_fits = dense_bytes <= max_schur_bytes;
         let dense_lower = eq.saturating_mul(eq.saturating_add(1)) / 2;
@@ -1852,7 +1946,8 @@ impl HermitianKktBackend {
                 dense_lower.saturating_mul(SPARSE_DENSITY_NUMERATOR) / SPARSE_DENSITY_DENOMINATOR,
             );
             if let Some(col_rows) = scaling.row_cooccurrence(&layout, abort_nnz)
-                && let Ok(solver) = SparseSchurSolver::try_new(eq, &col_rows, max_schur_bytes)
+                && let Ok(solver) =
+                    SparseSchurSolver::try_new(eq, &col_rows, max_schur_bytes, threads)
                 && (!dense_fits || (eq >= 128 && solver.nnz_l().saturating_mul(4) < dense_lower))
             {
                 sparse_selected = Some(solver);
@@ -1932,7 +2027,10 @@ impl SchurBackend for HermitianKktBackend {
                     .assemble_dense(&self.layout, schur, self.threads)?;
                 if eq > 0 {
                     let schur = buffer.take().expect("assembled Schur buffer");
-                    *factor = Some(SchurFactor::from_checked_lower_owned(schur)?);
+                    *factor = Some(SchurFactor::from_checked_lower_owned_with_threads(
+                        schur,
+                        self.threads,
+                    )?);
                 }
             }
             HermitianSchurStorage::Sparse(sparse) => {
@@ -2017,7 +2115,7 @@ mod tests {
                 let x: Vec<_> = (0..area)
                     .map(|i| Complex64::new(shift + (i as f64 - 2.0) / 3.0, 1.0 - i as f64 / 11.0))
                     .collect();
-                PsdWorkspace::congruence(side, &g, &x, &mut gx, &mut gxg).unwrap();
+                PsdWorkspace::congruence(Par::Seq, side, &g, &x, &mut gx, &mut gxg).unwrap();
                 let saved_gx = gx.clone();
                 let saved_gxg = gxg.clone();
                 if side <= 5 {
@@ -2040,12 +2138,14 @@ mod tests {
                     }
                 }
                 assert!(
-                    PsdWorkspace::congruence(side, &g, &x[..area - 1], &mut gx, &mut gxg).is_err()
+                    PsdWorkspace::congruence(Par::Seq, side, &g, &x[..area - 1], &mut gx, &mut gxg)
+                        .is_err()
                 );
                 assert_eq!(gx, saved_gx);
                 assert_eq!(gxg, saved_gxg);
                 assert!(
-                    PsdWorkspace::congruence(side, &g, &x, &mut gx, &mut gxg[..area - 1]).is_err()
+                    PsdWorkspace::congruence(Par::Seq, side, &g, &x, &mut gx, &mut gxg[..area - 1])
+                        .is_err()
                 );
                 assert_eq!(gxg, saved_gxg);
             }
@@ -2180,7 +2280,7 @@ mod tests {
         let d = [0.7, 1.5, 2.0, 0.3, 3.0, 0.55, 2.25, 0.99, 1.2];
         let types = [Zero(e.len()), HermitianPsd(n)];
         let layout = Layout::new(&selector(&e, &d), &types).unwrap();
-        let mut scaling = Scaling::new(&layout).unwrap();
+        let mut scaling = Scaling::new(&layout, 1).unwrap();
         let BlockScaling::Psd(block) = &mut scaling.blocks[0] else {
             panic!("expected a PSD block");
         };
@@ -2280,7 +2380,7 @@ mod tests {
         let data = ProblemData::new(&vec![0.3; n], &a, &b, &types, &settings);
         let mut cones = CompositeCone::new(&types, true);
         let mut solver = new_solver(&data).unwrap();
-        assert_eq!(solver.backend.scaling.workspace.x.len(), 9);
+        assert_eq!(solver.backend.scaling.workspaces[0].1.x.len(), 9);
         // The Hermitian S and Z each have genuine complex off-diagonal values.
         let s = [
             0., 0., 0., 3., 0.4, -0.7, 2., -0.2, 0.6, 0.3, 0.4, 1.5, 2., 0.3, 1.8, 1.3, 2.8,
@@ -2429,7 +2529,7 @@ mod tests {
         }
         solver.backend.schur_storage = HermitianSchurStorage::Dense {
             buffer: None,
-            factor: Some(SchurFactor::from_checked_lower_owned(schur).unwrap()),
+            factor: Some(SchurFactor::from_checked_lower_owned_with_threads(schur, 1).unwrap()),
         };
         let rhs = [
             0.3, 0.7, 0.1, 0.4, -0.8, 0.9, -0.45, 0.2, -0.1, 0.6, 0.7, -0.3,

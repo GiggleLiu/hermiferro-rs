@@ -96,6 +96,7 @@ struct RealPsdData {
 
 /// Real symmetric PSD cone of matrix side `n` (`numel = n(n+1)/2`, `degree = n`).
 pub struct RealPsdCone {
+    pub(super) threads: usize,
     n: usize,
     numel: usize,
     data: Box<RealPsdData>,
@@ -117,6 +118,7 @@ impl RealPsdCone {
         set_identity(n, &mut r);
         set_identity(n, &mut r_inv);
         let mut cone = Self {
+            threads: 1,
             n,
             numel,
             data: Box::new(RealPsdData {
@@ -183,9 +185,9 @@ impl RealPsdCone {
         }
         let d = &mut *self.data;
         svec_to_mat(n, &mut d.w1, z);
-        let Ok(eigs) = MatRef::from_column_major_slice(&d.w1, n, n)
-            .self_adjoint_eigenvalues(Side::Lower, Par::Seq)
-        else {
+        let Ok(eigs) = crate::parallel::with_psd_par(self.threads, n, |par| {
+            MatRef::from_column_major_slice(&d.w1, n, n).self_adjoint_eigenvalues(Side::Lower, par)
+        }) else {
             return (f64::NAN, f64::NAN);
         };
         let mut min_eig = f64::INFINITY;
@@ -261,99 +263,106 @@ impl RealPsdCone {
 
         svec_to_mat(n, &mut d.w1, s);
         svec_to_mat(n, &mut d.w2, z);
-        let Ok(c1) = MatRef::from_column_major_slice(&d.w1, n, n).llt(Side::Lower, Par::Seq) else {
-            return false;
-        };
-        let Ok(c2) = MatRef::from_column_major_slice(&d.w2, n, n).llt(Side::Lower, Par::Seq) else {
-            return false;
-        };
-        // Copy lower Cholesky factors with zeroed upper triangles into w1 (L1) and w2 (L2).
-        let (l1_ref, l2_ref) = (c1.L(), c2.L());
-        d.w1.fill(0.0);
-        d.w2.fill(0.0);
-        for j in 0..n {
-            for i in j..n {
-                d.w1[i + j * n] = l1_ref[(i, j)];
-                d.w2[i + j * n] = l2_ref[(i, j)];
+        crate::parallel::with_psd_par(self.threads, n, |mut par| {
+            let Ok(c1) =
+                MatRef::from_column_major_slice(&d.w1, n, n).llt(Side::Lower, par.reborrow())
+            else {
+                return false;
+            };
+            let Ok(c2) =
+                MatRef::from_column_major_slice(&d.w2, n, n).llt(Side::Lower, par.reborrow())
+            else {
+                return false;
+            };
+            // Copy lower Cholesky factors with zeroed upper triangles into w1 (L1) and w2 (L2).
+            let (l1_ref, l2_ref) = (c1.L(), c2.L());
+            d.w1.fill(0.0);
+            d.w2.fill(0.0);
+            for j in 0..n {
+                for i in j..n {
+                    d.w1[i + j * n] = l1_ref[(i, j)];
+                    d.w2[i + j * n] = l2_ref[(i, j)];
+                }
             }
-        }
-        // w3 = L2^T * L1
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(&d.w2, n, n).transpose(),
-            MatRef::from_column_major_slice(&d.w1, n, n),
-            1.0,
-            Par::Seq,
-        );
-        let Ok(svd) = MatRef::from_column_major_slice(&d.w3, n, n).thin_svd(Par::Seq) else {
-            return false;
-        };
-        let s_col = svd.S().column_vector();
-        for i in 0..n {
-            let v = s_col[i];
-            if !v.is_finite() || v <= 0.0 {
+            // w3 = L2^T * L1
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(&d.w2, n, n).transpose(),
+                MatRef::from_column_major_slice(&d.w1, n, n),
+                1.0,
+                par.reborrow(),
+            );
+            let Ok(svd) = MatRef::from_column_major_slice(&d.w3, n, n).thin_svd(par.reborrow())
+            else {
+                return false;
+            };
+            let s_col = svd.S().column_vector();
+            for i in 0..n {
+                let v = s_col[i];
+                if !v.is_finite() || v <= 0.0 {
+                    return false;
+                }
+                d.lambda[i] = v;
+                d.lambda_inv_sqrt[i] = v.sqrt().recip();
+            }
+            // R = L1 * V * diag(lambda^-1/2)
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.r, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(&d.w1, n, n),
+                svd.V(),
+                1.0,
+                par.reborrow(),
+            );
+            for (col, &scale) in d.r.chunks_exact_mut(n).zip(&d.lambda_inv_sqrt) {
+                for v in col {
+                    *v *= scale;
+                }
+            }
+            // Rinv = diag(lambda^-1/2) * U^T * L2^T
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.r_inv, n, n),
+                Accum::Replace,
+                svd.U().transpose(),
+                MatRef::from_column_major_slice(&d.w2, n, n).transpose(),
+                1.0,
+                par.reborrow(),
+            );
+            for col in d.r_inv.chunks_exact_mut(n) {
+                for (v, &scale) in col.iter_mut().zip(&d.lambda_inv_sqrt) {
+                    *v *= scale;
+                }
+            }
+            // G = R * R^T (symmetrized)
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.w1, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(&d.r, n, n),
+                MatRef::from_column_major_slice(&d.r, n, n).transpose(),
+                1.0,
+                par.reborrow(),
+            );
+            if d.r
+                .iter()
+                .chain(&d.r_inv)
+                .chain(&d.w1)
+                .any(|v| !v.is_finite())
+            {
                 return false;
             }
-            d.lambda[i] = v;
-            d.lambda_inv_sqrt[i] = v.sqrt().recip();
-        }
-        // R = L1 * V * diag(lambda^-1/2)
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.r, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(&d.w1, n, n),
-            svd.V(),
-            1.0,
-            Par::Seq,
-        );
-        for (col, &scale) in d.r.chunks_exact_mut(n).zip(&d.lambda_inv_sqrt) {
-            for v in col {
-                *v *= scale;
+            for j in 0..n {
+                for i in 0..=j {
+                    let sym = 0.5 * (d.w1[i + j * n] + d.w1[j + i * n]);
+                    d.g[i + j * n] = sym;
+                    d.g[j + i * n] = sym;
+                }
             }
-        }
-        // Rinv = diag(lambda^-1/2) * U^T * L2^T
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.r_inv, n, n),
-            Accum::Replace,
-            svd.U().transpose(),
-            MatRef::from_column_major_slice(&d.w2, n, n).transpose(),
-            1.0,
-            Par::Seq,
-        );
-        for col in d.r_inv.chunks_exact_mut(n) {
-            for (v, &scale) in col.iter_mut().zip(&d.lambda_inv_sqrt) {
-                *v *= scale;
+            if !d.implicit {
+                pack_skron_triu(n, &d.g, &mut d.hs_packed);
             }
-        }
-        // G = R * R^T (symmetrized)
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.w1, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(&d.r, n, n),
-            MatRef::from_column_major_slice(&d.r, n, n).transpose(),
-            1.0,
-            Par::Seq,
-        );
-        if d.r
-            .iter()
-            .chain(&d.r_inv)
-            .chain(&d.w1)
-            .any(|v| !v.is_finite())
-        {
-            return false;
-        }
-        for j in 0..n {
-            for i in 0..=j {
-                let sym = 0.5 * (d.w1[i + j * n] + d.w1[j + i * n]);
-                d.g[i + j * n] = sym;
-                d.g[j + i * n] = sym;
-            }
-        }
-        if !d.implicit {
-            pack_skron_triu(n, &d.g, &mut d.hs_packed);
-        }
-        true
+            true
+        })
     }
 
     pub(crate) fn get_hs(&self, packed: &mut [f64]) {
@@ -377,47 +386,49 @@ impl RealPsdCone {
         let d = &mut *self.data;
         svec_to_mat(n, &mut d.w1, x);
         // Evaluate H(X) = R (R^T X R) R^T using the half-log-condition factor R.
-        let r = MatRef::from_column_major_slice(&d.r, n, n);
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.w2, n, n),
-            Accum::Replace,
-            r.transpose(),
-            MatRef::from_column_major_slice(&d.w1, n, n),
-            1.0,
-            Par::Seq,
-        );
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(&d.w2, n, n),
-            r,
-            1.0,
-            Par::Seq,
-        );
-        for j in 0..n {
-            for i in 0..j {
-                let sym = 0.5 * (d.w3[i + j * n] + d.w3[j + i * n]);
-                d.w3[i + j * n] = sym;
-                d.w3[j + i * n] = sym;
+        crate::parallel::with_psd_par(self.threads, n, |mut par| {
+            let r = MatRef::from_column_major_slice(&d.r, n, n);
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.w2, n, n),
+                Accum::Replace,
+                r.transpose(),
+                MatRef::from_column_major_slice(&d.w1, n, n),
+                1.0,
+                par.reborrow(),
+            );
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(&d.w2, n, n),
+                r,
+                1.0,
+                par.reborrow(),
+            );
+            for j in 0..n {
+                for i in 0..j {
+                    let sym = 0.5 * (d.w3[i + j * n] + d.w3[j + i * n]);
+                    d.w3[i + j * n] = sym;
+                    d.w3[j + i * n] = sym;
+                }
             }
-        }
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.w2, n, n),
-            Accum::Replace,
-            r,
-            MatRef::from_column_major_slice(&d.w3, n, n),
-            1.0,
-            Par::Seq,
-        );
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.w1, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(&d.w2, n, n),
-            r.transpose(),
-            1.0,
-            Par::Seq,
-        );
-        mat_to_svec(n, y, &d.w1);
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.w2, n, n),
+                Accum::Replace,
+                r,
+                MatRef::from_column_major_slice(&d.w3, n, n),
+                1.0,
+                par.reborrow(),
+            );
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.w1, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(&d.w2, n, n),
+                r.transpose(),
+                1.0,
+                par.reborrow(),
+            );
+            mat_to_svec(n, y, &d.w1);
+        })
     }
 
     /// Exact nonnegative quadratic form `<z, H z> = ||R^T Z R||_F^2`.
@@ -432,6 +443,7 @@ impl RealPsdCone {
         }
         let d = &mut *self.data;
         congruence(
+            self.threads,
             n,
             &d.r,
             false,
@@ -463,7 +475,17 @@ impl RealPsdCone {
             return;
         }
         let d = &mut *self.data;
-        congruence(n, &d.r, transpose, x, y, &mut d.w1, &mut d.w2, &mut d.w3);
+        congruence(
+            self.threads,
+            n,
+            &d.r,
+            transpose,
+            x,
+            y,
+            &mut d.w1,
+            &mut d.w2,
+            &mut d.w3,
+        );
     }
 
     /// `y = W^-1 x` (`transpose = false`: `Rinv^T X Rinv`) or `W^-T x` (`transpose = true`: `Rinv X Rinv^T`).
@@ -479,7 +501,15 @@ impl RealPsdCone {
         }
         let d = &mut *self.data;
         congruence(
-            n, &d.r_inv, transpose, x, y, &mut d.w1, &mut d.w2, &mut d.w3,
+            self.threads,
+            n,
+            &d.r_inv,
+            transpose,
+            x,
+            y,
+            &mut d.w1,
+            &mut d.w2,
+            &mut d.w3,
         );
     }
 
@@ -539,7 +569,17 @@ impl RealPsdCone {
                 *dst = val;
             }
         } else {
-            congruence(n, &d.r, false, dz, out, &mut d.w1, &mut d.w2, &mut d.w3);
+            congruence(
+                self.threads,
+                n,
+                &d.r,
+                false,
+                dz,
+                out,
+                &mut d.w1,
+                &mut d.w2,
+                &mut d.w3,
+            );
         }
         if d.primal_step.matches(ds) {
             for (dst, &(_, val)) in d.wvec.iter_mut().zip(&d.primal_step.entries) {
@@ -547,6 +587,7 @@ impl RealPsdCone {
             }
         } else {
             congruence(
+                self.threads,
                 n,
                 &d.r_inv,
                 true,
@@ -574,61 +615,63 @@ impl RealPsdCone {
             d.w2[i + i * n] += lam;
         }
         // d.w3 = S_hat * Z_hat
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(&d.w2, n, n),
-            MatRef::from_column_major_slice(&d.w1, n, n),
-            1.0,
-            Par::Seq,
-        );
-        // d.w1 = 0.5 * (S_hat Z_hat + Z_hat S_hat)
-        for j in 0..n {
-            for i in 0..=j {
-                let sym = 0.5 * (d.w3[i + j * n] + d.w3[j + i * n]);
-                if !sym.is_finite() {
+        crate::parallel::with_psd_par(self.threads, n, |mut par| {
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(&d.w2, n, n),
+                MatRef::from_column_major_slice(&d.w1, n, n),
+                1.0,
+                par.reborrow(),
+            );
+            // d.w1 = 0.5 * (S_hat Z_hat + Z_hat S_hat)
+            for j in 0..n {
+                for i in 0..=j {
+                    let sym = 0.5 * (d.w3[i + j * n] + d.w3[j + i * n]);
+                    if !sym.is_finite() {
+                        return false;
+                    }
+                    d.w1[i + j * n] = sym;
+                    d.w1[j + i * n] = sym;
+                }
+            }
+            let Ok(eig) = MatRef::from_column_major_slice(&d.w1, n, n)
+                .self_adjoint_eigen(Side::Lower, par.reborrow())
+            else {
+                return false;
+            };
+            let vals = eig.S().column_vector();
+            let u = eig.U();
+            let mut any_nonzero = false;
+            for j in 0..n {
+                let ev = vals[j];
+                if !ev.is_finite() {
                     return false;
                 }
-                d.w1[i + j * n] = sym;
-                d.w1[j + i * n] = sym;
+                let neg_delta = ev - ev.clamp(lo, hi);
+                if neg_delta != 0.0 {
+                    any_nonzero = true;
+                }
+                let col = &mut d.w2[j * n..(j + 1) * n];
+                for (i, dst) in col.iter_mut().enumerate() {
+                    *dst = neg_delta * u[(i, j)];
+                }
             }
-        }
-        let Ok(eig) =
-            MatRef::from_column_major_slice(&d.w1, n, n).self_adjoint_eigen(Side::Lower, Par::Seq)
-        else {
-            return false;
-        };
-        let vals = eig.S().column_vector();
-        let u = eig.U();
-        let mut any_nonzero = false;
-        for j in 0..n {
-            let ev = vals[j];
-            if !ev.is_finite() {
-                return false;
+            if !any_nonzero {
+                out.fill(0.0);
+                return true;
             }
-            let neg_delta = ev - ev.clamp(lo, hi);
-            if neg_delta != 0.0 {
-                any_nonzero = true;
-            }
-            let col = &mut d.w2[j * n..(j + 1) * n];
-            for (i, dst) in col.iter_mut().enumerate() {
-                *dst = neg_delta * u[(i, j)];
-            }
-        }
-        if !any_nonzero {
-            out.fill(0.0);
-            return true;
-        }
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(&d.w2, n, n),
-            u.transpose(),
-            1.0,
-            Par::Seq,
-        );
-        mat_to_svec(n, out, &d.w3);
-        out.iter().all(|v| v.is_finite())
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(&d.w2, n, n),
+                u.transpose(),
+                1.0,
+                par.reborrow(),
+            );
+            mat_to_svec(n, out, &d.w3);
+            out.iter().all(|v| v.is_finite())
+        })
     }
 
     pub fn step_length(&mut self, dz: &[f64], ds: &[f64], cap: f64) -> (f64, f64) {
@@ -649,6 +692,7 @@ impl RealPsdCone {
         d.dual_step.valid = false;
         d.primal_step.valid = false;
         congruence(
+            self.threads,
             n,
             &d.r,
             false,
@@ -660,6 +704,7 @@ impl RealPsdCone {
         );
         d.dual_step.remember(dz, &d.wvec);
         let az = psd_step_component(
+            self.threads,
             n,
             &d.wvec,
             &d.lambda_inv_sqrt,
@@ -669,6 +714,7 @@ impl RealPsdCone {
             &mut d.w2,
         );
         congruence(
+            self.threads,
             n,
             &d.r_inv,
             true,
@@ -680,6 +726,7 @@ impl RealPsdCone {
         );
         d.primal_step.remember(ds, &d.wvec);
         let a_s = psd_step_component(
+            self.threads,
             n,
             &d.wvec,
             &d.lambda_inv_sqrt,
@@ -704,15 +751,17 @@ impl RealPsdCone {
         svec_to_mat(n, &mut d.w1, y);
         svec_to_mat(n, &mut d.w2, z);
         // (Y Z + Z Y) / 2; mat_to_svec averages (i,j) and (j,i) so Y*Z suffices because (Y*Z)^T = Z*Y.
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(&d.w1, n, n),
-            MatRef::from_column_major_slice(&d.w2, n, n),
-            1.0,
-            Par::Seq,
-        );
-        mat_to_svec(n, out, &d.w3);
+        crate::parallel::with_psd_par(self.threads, n, |mut par| {
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(&d.w1, n, n),
+                MatRef::from_column_major_slice(&d.w2, n, n),
+                1.0,
+                par.reborrow(),
+            );
+            mat_to_svec(n, out, &d.w3);
+        })
     }
 
     fn lambda_inv_circ_op(&mut self, out: &mut [f64], z: &[f64]) {
@@ -741,6 +790,7 @@ fn scalar_step(gamma: f64, cap: f64) -> f64 {
 
 #[allow(clippy::too_many_arguments)]
 fn congruence(
+    threads: usize,
     n: usize,
     rx: &[f64],
     transpose: bool,
@@ -753,47 +803,51 @@ fn congruence(
     svec_to_mat(n, w1, x);
     let r_ref = MatRef::from_column_major_slice(rx, n, n);
     let x_ref = MatRef::from_column_major_slice(w1, n, n);
-    if transpose {
-        // R * X * R^T
-        matmul(
-            MatMut::from_column_major_slice_mut(w2, n, n),
-            Accum::Replace,
-            x_ref,
-            r_ref.transpose(),
-            1.0,
-            Par::Seq,
-        );
-        matmul(
-            MatMut::from_column_major_slice_mut(w3, n, n),
-            Accum::Replace,
-            r_ref,
-            MatRef::from_column_major_slice(w2, n, n),
-            1.0,
-            Par::Seq,
-        );
-    } else {
-        // R^T * X * R
-        matmul(
-            MatMut::from_column_major_slice_mut(w2, n, n),
-            Accum::Replace,
-            r_ref.transpose(),
-            x_ref,
-            1.0,
-            Par::Seq,
-        );
-        matmul(
-            MatMut::from_column_major_slice_mut(w3, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(w2, n, n),
-            r_ref,
-            1.0,
-            Par::Seq,
-        );
-    }
-    mat_to_svec(n, y, w3);
+    crate::parallel::with_psd_par(threads, n, |mut par| {
+        if transpose {
+            // R * X * R^T
+            matmul(
+                MatMut::from_column_major_slice_mut(w2, n, n),
+                Accum::Replace,
+                x_ref,
+                r_ref.transpose(),
+                1.0,
+                par.reborrow(),
+            );
+            matmul(
+                MatMut::from_column_major_slice_mut(w3, n, n),
+                Accum::Replace,
+                r_ref,
+                MatRef::from_column_major_slice(w2, n, n),
+                1.0,
+                par.reborrow(),
+            );
+        } else {
+            // R^T * X * R
+            matmul(
+                MatMut::from_column_major_slice_mut(w2, n, n),
+                Accum::Replace,
+                r_ref.transpose(),
+                x_ref,
+                1.0,
+                par.reborrow(),
+            );
+            matmul(
+                MatMut::from_column_major_slice_mut(w3, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(w2, n, n),
+                r_ref,
+                1.0,
+                par.reborrow(),
+            );
+        }
+        mat_to_svec(n, y, w3);
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn psd_step_component(
+    threads: usize,
     n: usize,
     d_svec: &[f64],
     lambda_inv_sqrt: &[f64],
@@ -811,9 +865,9 @@ fn psd_step_component(
     if check_cap && step_cap_feasible(n, delta, cap, scratch) {
         return cap;
     }
-    let Ok(eigs) = MatRef::from_column_major_slice(delta, n, n)
-        .self_adjoint_eigenvalues(Side::Lower, Par::Seq)
-    else {
+    let Ok(eigs) = crate::parallel::with_psd_par(threads, n, |par| {
+        MatRef::from_column_major_slice(delta, n, n).self_adjoint_eigenvalues(Side::Lower, par)
+    }) else {
         return 0.0;
     };
     let mut min_eig = f64::INFINITY;

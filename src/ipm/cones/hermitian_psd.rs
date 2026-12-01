@@ -82,6 +82,7 @@ impl Op {
 }
 
 fn matmul_into(
+    par: Par<'_>,
     n: usize,
     a: &[Complex64],
     op_a: Op,
@@ -94,16 +95,17 @@ fn matmul_into(
     let out = MatMut::from_column_major_slice_mut(out, n, n);
     let one = Complex64::new(1.0, 0.0);
     match (op_a, op_b) {
-        (Op::Normal, Op::Normal) => matmul(out, Accum::Replace, a, b, one, Par::Seq),
-        (Op::Normal, Op::Adjoint) => matmul(out, Accum::Replace, a, b.adjoint(), one, Par::Seq),
-        (Op::Adjoint, Op::Normal) => matmul(out, Accum::Replace, a.adjoint(), b, one, Par::Seq),
+        (Op::Normal, Op::Normal) => matmul(out, Accum::Replace, a, b, one, par),
+        (Op::Normal, Op::Adjoint) => matmul(out, Accum::Replace, a, b.adjoint(), one, par),
+        (Op::Adjoint, Op::Normal) => matmul(out, Accum::Replace, a.adjoint(), b, one, par),
         (Op::Adjoint, Op::Adjoint) => {
-            matmul(out, Accum::Replace, a.adjoint(), b.adjoint(), one, Par::Seq)
+            matmul(out, Accum::Replace, a.adjoint(), b.adjoint(), one, par)
         }
     }
 }
 
 fn congruence_into(
+    threads: usize,
     n: usize,
     a: &[Complex64],
     op: Op,
@@ -111,8 +113,10 @@ fn congruence_into(
     scratch: &mut [Complex64],
     out: &mut [Complex64],
 ) {
-    matmul_into(n, a, op, x, Op::Normal, scratch);
-    matmul_into(n, scratch, Op::Normal, a, op.adjoint(), out);
+    crate::parallel::with_psd_par(threads, n, |mut par| {
+        matmul_into(par.reborrow(), n, a, op, x, Op::Normal, scratch);
+        matmul_into(par.reborrow(), n, scratch, Op::Normal, a, op.adjoint(), out);
+    })
 }
 
 fn set_identity(n: usize, matrix: &mut [Complex64]) {
@@ -203,6 +207,7 @@ impl HermitianConeData {
 
 /// Complex Hermitian PSD cone of matrix side `n` (`numel = n^2`, `degree = n`).
 pub(crate) struct HermitianPsdCone {
+    pub(super) threads: usize,
     n: usize,
     data: Box<HermitianConeData>,
 }
@@ -223,6 +228,7 @@ impl HermitianPsdCone {
         let matrix = || vec![Complex64::default(); width];
         let scratch = || if n > 1 { matrix() } else { Vec::new() };
         let mut cone = Self {
+            threads: 1,
             n,
             data: Box::new(HermitianConeData {
                 coordinates,
@@ -290,7 +296,7 @@ impl HermitianPsdCone {
         let f = &mut *self.data;
         unpack(n, &f.coordinates, z, &mut f.x);
         #[cfg(not(feature = "native-lapack"))]
-        let spectrum = eigenvalues::<true>(n, &f.x);
+        let spectrum = eigenvalues::<true>(self.threads, n, &f.x);
         #[cfg(feature = "native-lapack")]
         let spectrum = f
             .eigen_workspace
@@ -347,76 +353,94 @@ impl HermitianPsdCone {
         }
         unpack(n, &f.coordinates, s, &mut f.x);
         unpack(n, &f.coordinates, z, &mut f.y);
-        let ls_llt = MatRef::from_column_major_slice(&f.x, n, n)
-            .llt(Side::Lower, Par::Seq)
-            .ok()?;
-        let lz_llt = MatRef::from_column_major_slice(&f.y, n, n)
-            .llt(Side::Lower, Par::Seq)
-            .ok()?;
-        let (ls_ref, lz_ref) = (ls_llt.L(), lz_llt.L());
-        f.x.fill(Complex64::default());
-        f.y.fill(Complex64::default());
-        for j in 0..n {
-            for i in j..n {
-                f.x[i + j * n] = ls_ref[(i, j)];
-                f.y[i + j * n] = lz_ref[(i, j)];
+        crate::parallel::with_psd_par(self.threads, n, |mut par| {
+            let ls_llt = MatRef::from_column_major_slice(&f.x, n, n)
+                .llt(Side::Lower, par.reborrow())
+                .ok()?;
+            let lz_llt = MatRef::from_column_major_slice(&f.y, n, n)
+                .llt(Side::Lower, par.reborrow())
+                .ok()?;
+            let (ls_ref, lz_ref) = (ls_llt.L(), lz_llt.L());
+            f.x.fill(Complex64::default());
+            f.y.fill(Complex64::default());
+            for j in 0..n {
+                for i in j..n {
+                    f.x[i + j * n] = ls_ref[(i, j)];
+                    f.y[i + j * n] = lz_ref[(i, j)];
+                }
             }
-        }
-        matmul_into(n, &f.y, Op::Adjoint, &f.x, Op::Normal, &mut f.tmp1);
-        let svd = MatRef::from_column_major_slice(&f.tmp1, n, n)
-            .thin_svd(Par::Seq)
-            .ok()?;
-        let s_col = svd.S().column_vector();
-        for i in 0..n {
-            let value = s_col[i].re;
-            if !value.is_finite() || value <= 0.0 {
+            matmul_into(
+                par.reborrow(),
+                n,
+                &f.y,
+                Op::Adjoint,
+                &f.x,
+                Op::Normal,
+                &mut f.tmp1,
+            );
+            let svd = MatRef::from_column_major_slice(&f.tmp1, n, n)
+                .thin_svd(par.reborrow())
+                .ok()?;
+            let s_col = svd.S().column_vector();
+            for i in 0..n {
+                let value = s_col[i].re;
+                if !value.is_finite() || value <= 0.0 {
+                    return None;
+                }
+                f.lambda[i] = value;
+                f.lambda_inv_sqrt[i] = value.sqrt().recip();
+            }
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut f.tmp1, n, n),
+                Accum::Replace,
+                MatRef::from_column_major_slice(&f.x, n, n),
+                svd.V(),
+                Complex64::new(1.0, 0.0),
+                par.reborrow(),
+            );
+            matmul(
+                MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
+                Accum::Replace,
+                svd.U().adjoint(),
+                MatRef::from_column_major_slice(&f.y, n, n).adjoint(),
+                Complex64::new(1.0, 0.0),
+                par.reborrow(),
+            );
+            for (column, &scale) in f.tmp1.chunks_exact_mut(n).zip(&f.lambda_inv_sqrt) {
+                for value in column {
+                    *value *= scale;
+                }
+            }
+            for column in f.tmp2.chunks_exact_mut(n) {
+                for (value, &scale) in column.iter_mut().zip(&f.lambda_inv_sqrt) {
+                    *value *= scale;
+                }
+            }
+            matmul_into(
+                par.reborrow(),
+                n,
+                &f.tmp1,
+                Op::Normal,
+                &f.tmp1,
+                Op::Adjoint,
+                &mut f.x,
+            );
+            if [f.tmp1.as_slice(), f.tmp2.as_slice(), f.x.as_slice()]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.re.is_finite() || !v.im.is_finite())
+            {
                 return None;
             }
-            f.lambda[i] = value;
-            f.lambda_inv_sqrt[i] = value.sqrt().recip();
-        }
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut f.tmp1, n, n),
-            Accum::Replace,
-            MatRef::from_column_major_slice(&f.x, n, n),
-            svd.V(),
-            Complex64::new(1.0, 0.0),
-            Par::Seq,
-        );
-        matmul(
-            MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
-            Accum::Replace,
-            svd.U().adjoint(),
-            MatRef::from_column_major_slice(&f.y, n, n).adjoint(),
-            Complex64::new(1.0, 0.0),
-            Par::Seq,
-        );
-        for (column, &scale) in f.tmp1.chunks_exact_mut(n).zip(&f.lambda_inv_sqrt) {
-            for value in column {
-                *value *= scale;
+            f.r.copy_from_slice(&f.tmp1);
+            f.r_inv.copy_from_slice(&f.tmp2);
+            for j in 0..n {
+                for i in 0..n {
+                    f.g[idx(n, i, j)] = symmetrized(n, &f.x, i, j);
+                }
             }
-        }
-        for column in f.tmp2.chunks_exact_mut(n) {
-            for (value, &scale) in column.iter_mut().zip(&f.lambda_inv_sqrt) {
-                *value *= scale;
-            }
-        }
-        matmul_into(n, &f.tmp1, Op::Normal, &f.tmp1, Op::Adjoint, &mut f.x);
-        if [f.tmp1.as_slice(), f.tmp2.as_slice(), f.x.as_slice()]
-            .into_iter()
-            .flatten()
-            .any(|v| !v.re.is_finite() || !v.im.is_finite())
-        {
-            return None;
-        }
-        f.r.copy_from_slice(&f.tmp1);
-        f.r_inv.copy_from_slice(&f.tmp2);
-        for j in 0..n {
-            for i in 0..n {
-                f.g[idx(n, i, j)] = symmetrized(n, &f.x, i, j);
-            }
-        }
-        Some(())
+            Some(())
+        })
     }
 
     pub(crate) fn get_hs(&self, packed: &mut [f64]) {
@@ -464,7 +488,15 @@ impl HermitianPsdCone {
             return v * v;
         }
         unpack(n, &f.coordinates, z, &mut f.x);
-        congruence_into(n, &f.r, Op::Adjoint, &f.x, &mut f.tmp1, &mut f.tmp2);
+        congruence_into(
+            self.threads,
+            n,
+            &f.r,
+            Op::Adjoint,
+            &f.x,
+            &mut f.tmp1,
+            &mut f.tmp2,
+        );
         f.tmp2.iter().map(|c| c.norm_sqr()).sum()
     }
 
@@ -549,7 +581,9 @@ impl HermitianPsdCone {
             f.x[i + i * n].re += lam;
         }
         // 3. tmp1 = S_hat * Z_hat; x = 0.5 * (tmp1 + tmp1^H)
-        matmul_into(n, &f.x, Op::Normal, &f.y, Op::Normal, &mut f.tmp1);
+        crate::parallel::with_psd_par(self.threads, n, |par| {
+            matmul_into(par, n, &f.x, Op::Normal, &f.y, Op::Normal, &mut f.tmp1)
+        });
         for j in 0..n {
             for i in 0..=j {
                 let sym = symmetrized(n, &f.tmp1, i, j);
@@ -585,20 +619,22 @@ impl HermitianPsdCone {
                 out.fill(0.0);
                 return true;
             }
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
-                Accum::Replace,
-                MatRef::from_column_major_slice(&f.tmp1, n, n),
-                MatRef::from_column_major_slice(vecs, n, n).adjoint(),
-                Complex64::new(1.0, 0.0),
-                Par::Seq,
-            );
+            crate::parallel::with_psd_par(self.threads, n, |par| {
+                matmul(
+                    MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
+                    Accum::Replace,
+                    MatRef::from_column_major_slice(&f.tmp1, n, n),
+                    MatRef::from_column_major_slice(vecs, n, n).adjoint(),
+                    Complex64::new(1.0, 0.0),
+                    par,
+                )
+            });
         }
         #[cfg(not(feature = "native-lapack"))]
         {
-            let Ok(eig) = MatRef::from_column_major_slice(&f.x, n, n)
-                .self_adjoint_eigen(Side::Lower, Par::Seq)
-            else {
+            let Ok(eig) = crate::parallel::with_psd_par(self.threads, n, |par| {
+                MatRef::from_column_major_slice(&f.x, n, n).self_adjoint_eigen(Side::Lower, par)
+            }) else {
                 return false;
             };
             let vals = eig.S().column_vector();
@@ -622,14 +658,16 @@ impl HermitianPsdCone {
                 out.fill(0.0);
                 return true;
             }
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
-                Accum::Replace,
-                MatRef::from_column_major_slice(&f.tmp1, n, n),
-                u.adjoint(),
-                Complex64::new(1.0, 0.0),
-                Par::Seq,
-            );
+            crate::parallel::with_psd_par(self.threads, n, |par| {
+                matmul(
+                    MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
+                    Accum::Replace,
+                    MatRef::from_column_major_slice(&f.tmp1, n, n),
+                    u.adjoint(),
+                    Complex64::new(1.0, 0.0),
+                    par,
+                )
+            });
         }
         for (dest, val) in out
             .iter_mut()
@@ -679,7 +717,7 @@ impl HermitianPsdCone {
             Scaling::G => &f.g,
         };
         unpack(n, &f.coordinates, x, &mut f.x);
-        congruence_into(n, matrix, op, &f.x, &mut f.tmp1, &mut f.tmp2);
+        congruence_into(self.threads, n, matrix, op, &f.x, &mut f.tmp1, &mut f.tmp2);
         for (dest, val) in y
             .iter_mut()
             .zip(packed_congruence(n, &f.coordinates, &f.tmp2))
@@ -718,7 +756,7 @@ impl HermitianPsdCone {
         };
         cached.valid = false;
         unpack(n, &f.coordinates, direction, &mut f.x);
-        congruence_into(n, matrix, op, &f.x, &mut f.tmp1, &mut f.tmp2);
+        congruence_into(self.threads, n, matrix, op, &f.x, &mut f.tmp1, &mut f.tmp2);
         cached.remember(direction, packed_congruence(n, &f.coordinates, &f.tmp2));
         for (column, &right) in f.tmp2.chunks_exact_mut(n).zip(&f.lambda_inv_sqrt) {
             for (value, &left) in column.iter_mut().zip(&f.lambda_inv_sqrt) {
@@ -726,7 +764,7 @@ impl HermitianPsdCone {
             }
         }
         #[cfg(not(feature = "native-lapack"))]
-        let spectrum = eigenvalues::<false>(n, &f.tmp2);
+        let spectrum = eigenvalues::<false>(self.threads, n, &f.tmp2);
         #[cfg(feature = "native-lapack")]
         let spectrum = f
             .eigen_workspace
@@ -754,7 +792,9 @@ impl HermitianPsdCone {
         let f = &mut *self.data;
         unpack(n, &f.coordinates, y, &mut f.x);
         unpack(n, &f.coordinates, z, &mut f.y);
-        matmul_into(n, &f.x, Op::Normal, &f.y, Op::Normal, &mut f.tmp1);
+        crate::parallel::with_psd_par(self.threads, n, |par| {
+            matmul_into(par, n, &f.x, Op::Normal, &f.y, Op::Normal, &mut f.tmp1)
+        });
         for (value, &coordinate) in out.iter_mut().zip(&f.coordinates) {
             let (i, j) = coordinate.location();
             *value = coordinate.pack(symmetrized(n, &f.tmp1, i, j));
@@ -763,10 +803,15 @@ impl HermitianPsdCone {
 }
 
 #[cfg(not(feature = "native-lapack"))]
-fn eigenvalues<const POSITIVE_SUM: bool>(n: usize, x: &[Complex64]) -> Option<(f64, f64)> {
-    let values = MatRef::from_column_major_slice(x, n, n)
-        .self_adjoint_eigenvalues(Side::Lower, Par::Seq)
-        .ok()?;
+fn eigenvalues<const POSITIVE_SUM: bool>(
+    threads: usize,
+    n: usize,
+    x: &[Complex64],
+) -> Option<(f64, f64)> {
+    let values = crate::parallel::with_psd_par(threads, n, |par| {
+        MatRef::from_column_major_slice(x, n, n).self_adjoint_eigenvalues(Side::Lower, par)
+    })
+    .ok()?;
     summarize::<POSITIVE_SUM>(&values)
 }
 

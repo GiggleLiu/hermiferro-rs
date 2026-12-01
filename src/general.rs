@@ -327,7 +327,7 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
         block_schur_bytes: settings
             .block_schur_bytes
             .unwrap_or(crate::schur::MAX_SCHUR_BYTES),
-        num_threads: settings.num_threads,
+        num_threads: crate::parallel::worker_count(settings.num_threads),
         iterations: 0,
         optimizer_seconds: 0.0,
     };
@@ -357,6 +357,13 @@ enum KktBackend {
     Generic,
     RealSchur,
     HermitianSchur,
+}
+
+#[derive(Default)]
+struct CandidatePoints {
+    accepted: Option<GeneralSolution>,
+    best_rejected: Option<GeneralSolution>,
+    first_rejection: Option<String>,
 }
 
 struct SolveRun<'a> {
@@ -430,7 +437,13 @@ impl SolveRun<'_> {
                 return Err(Error::new("Hermitian Schur requires zero cone offsets"));
             }
             let layout = crate::hermitian_kkt::Layout::new(&reduction.a, cones)?;
-            reduction.reduce_rank(self.p, &layout, self.started, cfg.time_limit)
+            reduction.reduce_rank(
+                self.p,
+                &layout,
+                self.started,
+                cfg.time_limit,
+                self.num_threads,
+            )
         })();
         let (reason, unsuccessful) = match ranked {
             Ok(ranked) => {
@@ -543,7 +556,7 @@ impl SolveRun<'_> {
                     &reduction.a,
                     &reduction.b,
                     cones,
-                    schur_cfg,
+                    schur_cfg.with_threads(num_threads),
                     true,
                     |data, cones, settings| {
                         crate::hermitian_kkt::factory_with_options(
@@ -571,7 +584,7 @@ impl SolveRun<'_> {
                     &reduction.a,
                     &reduction.b,
                     cones,
-                    schur_cfg,
+                    schur_cfg.with_threads(num_threads),
                     true,
                     |data, cones, settings| {
                         crate::block_kkt::factory_with_options(
@@ -596,7 +609,14 @@ impl SolveRun<'_> {
                     generic_cfg.iterative_refinement_reltol =
                         generic_cfg.iterative_refinement_reltol.min(ir_tol);
                 }
-                IpmSolver::new(&p.c, &reduction.a, &reduction.b, cones, generic_cfg)
+                IpmSolver::new_with_threads(
+                    &p.c,
+                    &reduction.a,
+                    &reduction.b,
+                    cones,
+                    generic_cfg,
+                    num_threads,
+                )
             }
         };
         let setup_seconds = setup_started.elapsed().as_secs_f64();
@@ -611,30 +631,41 @@ impl SolveRun<'_> {
             self.optimizer_seconds += setup_seconds;
             return Ok(self.empty_solution(reduction, optimizer_tolerance));
         }
-        let (checked_candidate, first_rejection) = self.solve_checked(
-            &mut solver,
-            reduction,
-            optimizer_tolerance,
-            backend == KktBackend::HermitianSchur,
-            !self.native_schur_requested,
-        );
+        let candidates = self.solve_checked(&mut solver, reduction, optimizer_tolerance, backend);
         let raw = &solver.solution;
         self.iterations += raw.iterations;
         self.optimizer_seconds += setup_seconds + raw.solve_time;
-        let status = status_name(raw.status);
-        let already_checked = checked_candidate.is_some();
-        let mut out = checked_candidate
-            .unwrap_or_else(|| self.empty_solution(reduction, optimizer_tolerance));
+        let mut out = if let Some(accepted) = candidates.accepted {
+            accepted
+        } else {
+            let final_point = self.check_candidate(raw, reduction, optimizer_tolerance)?;
+            // If RealSchur stalled after a rejected point, keep the lower
+            // original-data error and report the actual termination status.
+            if let Some(mut prior) = candidates.best_rejected
+                && matches!(
+                    raw.status,
+                    IpmStatus::InsufficientProgress
+                        | IpmStatus::NumericalError
+                        | IpmStatus::AlmostSolved
+                        | IpmStatus::MaxIterations
+                        | IpmStatus::MaxTime
+                )
+                && solution_max_error(&prior) < solution_max_error(&final_point)
+            {
+                prior.diagnostics.push(format!(
+                    "Retained real block-Schur point from iteration {} after {}",
+                    prior.iterations, final_point.status
+                ));
+                prior.status = final_point.status;
+                prior
+            } else {
+                final_point
+            }
+        };
         out.iterations = self.iterations as usize;
         out.optimizer_seconds = self.optimizer_seconds;
-        out.upstream_status = status.into();
-        out.status = status.into();
-        if !already_checked {
-            out.x.clone_from(&raw.x);
-            out.s = reduction.restore(p, &raw.s, true)?;
-            out.z = reduction.restore(p, &raw.z, false)?;
-        }
-        if let Some(rejection) = first_rejection {
+        out.upstream_status = status_name(raw.status).into();
+        if let Some(rejection) = candidates.first_rejection {
             out.diagnostics.push(rejection);
         }
         let eq_rows = match cones.first() {
@@ -655,11 +686,23 @@ impl SolveRun<'_> {
                 linalg::cholesky_backend().into()
             }
         });
-        if already_checked {
-            out.seconds = started.elapsed().as_secs_f64();
-            return Ok(out);
-        }
-        check_solution(p, out, raw.status, started)
+        out.seconds = started.elapsed().as_secs_f64();
+        Ok(out)
+    }
+
+    fn check_candidate(
+        &self,
+        raw: &IpmSolution,
+        reduction: &EqualityReduction,
+        optimizer_tolerance: f64,
+    ) -> Result<GeneralSolution> {
+        let mut out = self.empty_solution(reduction, optimizer_tolerance);
+        out.x.clone_from(&raw.x);
+        out.s = reduction.restore(self.p, &raw.s, true)?;
+        out.z = reduction.restore(self.p, &raw.z, false)?;
+        out.iterations = raw.iterations as usize;
+        out.status = status_name(raw.status).into();
+        check_solution(self.p, out, raw.status, self.started)
     }
 
     fn solve_checked(
@@ -667,37 +710,30 @@ impl SolveRun<'_> {
         solver: &mut IpmSolver,
         reduction: &EqualityReduction,
         optimizer_tolerance: f64,
-        check_points: bool,
-        early_only: bool,
-    ) -> (Option<GeneralSolution>, Option<String>) {
-        let mut accepted = None;
-        let mut first_rejection = None;
+        backend: KktBackend,
+    ) -> CandidatePoints {
+        let check_points = matches!(backend, KktBackend::RealSchur | KktBackend::HermitianSchur);
+        let early_only = !check_points && !self.native_schur_requested;
+        let mut points = CandidatePoints::default();
         let mut best = f64::INFINITY;
         let mut stalled = 0;
         solver.solve_with_candidate_probe(|raw: &IpmSolution, early_probe: bool| {
             if !early_probe && (early_only || (raw.status == IpmStatus::Solved && !check_points)) {
                 return CandidateCheck::Accept;
             }
-            let candidate = (|| {
-                let mut out = self.empty_solution(reduction, optimizer_tolerance);
-                out.x.clone_from(&raw.x);
-                out.s = reduction.restore(self.p, &raw.s, true)?;
-                out.z = reduction.restore(self.p, &raw.z, false)?;
-                out.status = status_name(raw.status).into();
-                check_solution(self.p, out, raw.status, self.started)
-            })();
+            let candidate = self.check_candidate(raw, reduction, optimizer_tolerance);
             if early_probe {
                 if let Ok(out) = candidate
                     && out.status == "solved"
                 {
-                    accepted = Some(out);
+                    points.accepted = Some(out);
                     return CandidateCheck::Accept;
                 }
                 return CandidateCheck::Continue;
             }
             let error = match candidate {
                 Ok(out) if out.status == "solved" || out.solution_kind.ends_with("_certificate") => {
-                    accepted = Some(out);
+                    points.accepted = Some(out);
                     return CandidateCheck::Accept;
                 }
                 Ok(out) => {
@@ -706,17 +742,23 @@ impl SolveRun<'_> {
                         IpmStatus::DualInfeasible => "dual infeasibility",
                         _ => "native",
                     };
-                    first_rejection.get_or_insert_with(|| {
+                    points.first_rejection.get_or_insert_with(|| {
                         format!(
                             "Original-data checks rejected the first {kind} candidate at iteration {}{}",
                             raw.iterations,
                             candidate_errors_description(&out),
                         )
                     });
-                    solution_max_error(&out)
+                    let error = solution_max_error(&out);
+                    if backend == KktBackend::RealSchur && raw.status == IpmStatus::Solved
+                        && error < points.best_rejected.as_ref().map_or(f64::INFINITY, solution_max_error)
+                    {
+                        points.best_rejected = Some(out);
+                    }
+                    error
                 }
                 Err(error) => {
-                    first_rejection.get_or_insert_with(|| error.to_string());
+                    points.first_rejection.get_or_insert_with(|| error.to_string());
                     f64::INFINITY
                 }
             };
@@ -737,7 +779,7 @@ impl SolveRun<'_> {
                 CandidateCheck::Continue
             }
         });
-        (accepted, first_rejection)
+        points
     }
 
     fn empty_solution(

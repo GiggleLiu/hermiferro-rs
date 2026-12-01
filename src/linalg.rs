@@ -166,6 +166,7 @@ pub fn unpack_blocks(x: &[f64], sides: &[usize]) -> Result<Vec<Matrix>> {
 }
 pub struct SpdFactor {
     l: Matrix,
+    threads: usize,
 }
 impl SpdFactor {
     /// Read-only Cholesky lower factor.
@@ -176,8 +177,7 @@ impl SpdFactor {
         check_symmetric(a)?;
         Self::from_checked_symmetric(a)
     }
-    /// Validate and consume a symmetric matrix. The native backend factors its
-    /// allocation in place; the borrowed constructor preserves its input.
+    /// Validate and factor a symmetric matrix in its original allocation.
     pub fn new_owned(a: Matrix) -> Result<Self> {
         check_symmetric(&a)?;
         Self::from_checked_symmetric_owned(a)
@@ -196,65 +196,59 @@ impl SpdFactor {
         }
         Self::from_checked_symmetric_owned(a)
     }
-    /// Factor the lower triangle of an internally validated symmetric matrix.
-    /// The Schur assembler checks finite contractions; its internal lower-only
-    /// path leaves the ignored upper triangle unspecified. External callers
-    /// use `new`, which validates the full matrix.
+    /// Factor a copy of an internally validated symmetric matrix.
     pub(crate) fn from_checked_symmetric(a: &Matrix) -> Result<Self> {
-        if a.nrows() == 0 || a.nrows() != a.ncols() {
+        Self::from_checked_symmetric_owned(a.clone())
+    }
+
+    pub(crate) fn from_checked_symmetric_owned(a: Matrix) -> Result<Self> {
+        let mut factor = Self::from_checked_lower_owned_with_threads(a, 1)?;
+        for j in 0..factor.l.ncols() {
+            let (upper, lower) = factor.l.col_as_slice_mut(j).split_at_mut(j);
+            upper.fill(0.0);
+            crate::finite(lower, "Cholesky factor")?;
+        }
+        Ok(factor)
+    }
+
+    /// The assembler has checked the lower triangle. Neither the factor nor
+    /// the downstream triangular solves need the strict upper triangle.
+    pub(crate) fn from_checked_lower_owned_with_threads(a: Matrix, threads: usize) -> Result<Self> {
+        let n = a.nrows();
+        if n == 0 || n != a.ncols() {
             return Err(Error::new("expected nonempty square matrix"));
         }
         #[cfg(feature = "native-lapack")]
-        let l = crate::native_lapack::factor_lower(a)?;
+        let l = crate::native_lapack::factor_lower_owned_unzeroed(a)?;
         #[cfg(not(feature = "native-lapack"))]
         let l = {
-            let factor = a
-                .as_ref()
-                .llt(colmat::Side::Lower, colmat::Par::Seq)
-                .map_err(|_| Error::new("matrix is not positive definite"))?;
-            Matrix::from_fn(a.nrows(), a.ncols(), |i, j| {
-                if i >= j { factor.L()[(i, j)] } else { 0.0 }
-            })
+            use colmat::dyn_stack::{MemBuffer, MemStack};
+            use colmat::linalg::cholesky::llt::factor::{
+                cholesky_in_place, cholesky_in_place_scratch,
+            };
+            let mut l = a;
+            crate::parallel::with_par(threads.min(n.div_ceil(256)), n >= 512, |par| {
+                let req = cholesky_in_place_scratch::<f64>(n, par.shape(), Default::default());
+                let mut scratch = MemBuffer::try_new(req)
+                    .map_err(|_| Error::new("cannot allocate dense Schur factor scratch"))?;
+                cholesky_in_place(
+                    l.as_mut(),
+                    Default::default(),
+                    par,
+                    MemStack::new(&mut scratch),
+                    Default::default(),
+                )
+                .map_err(|_| Error::new("matrix is not positive definite"))
+            })?;
+            l
         };
-        Self::from_lower(l)
-    }
-    /// Consume an internally checked Schur lower triangle. The upper triangle
-    /// is ignored. Native DPOTRF overwrites this allocation; the portable
-    /// backend retains its existing factor path.
-    pub(crate) fn from_checked_symmetric_owned(a: Matrix) -> Result<Self> {
-        if a.nrows() == 0 || a.nrows() != a.ncols() {
-            return Err(Error::new("expected nonempty square matrix"));
-        }
-        #[cfg(feature = "native-lapack")]
-        {
-            Self::from_lower(crate::native_lapack::factor_lower_owned(a)?)
-        }
-        #[cfg(not(feature = "native-lapack"))]
-        {
-            Self::from_checked_symmetric(&a)
-        }
-    }
-    /// Consume an internally checked Schur lower triangle for internal KKT
-    /// triangular solves, which never read the upper triangle.
-    pub(crate) fn from_checked_lower_owned(a: Matrix) -> Result<Self> {
-        if a.nrows() == 0 || a.nrows() != a.ncols() {
-            return Err(Error::new("expected nonempty square matrix"));
-        }
-        #[cfg(feature = "native-lapack")]
-        {
-            Self::from_lower_diag_checked(crate::native_lapack::factor_lower_owned_unzeroed(a)?)
-        }
-        #[cfg(not(feature = "native-lapack"))]
-        {
-            Self::from_checked_symmetric(&a)
-        }
+        Self::from_lower_diag_checked(l, threads)
     }
     /// Recover the allocation only when the old factor is no longer needed.
     pub(crate) fn into_matrix(self) -> Matrix {
         self.l
     }
-    #[cfg(feature = "native-lapack")]
-    fn from_lower_diag_checked(l: Matrix) -> Result<Self> {
+    fn from_lower_diag_checked(l: Matrix, threads: usize) -> Result<Self> {
         for j in 0..l.ncols() {
             let diag = l.col_as_slice(j)[j];
             if diag <= 0.0 || !diag.is_finite() {
@@ -265,23 +259,7 @@ impl SpdFactor {
                 }));
             }
         }
-        Ok(Self { l })
-    }
-    fn from_lower(l: Matrix) -> Result<Self> {
-        for j in 0..l.ncols() {
-            let column = &l.col_as_slice(j)[j..];
-            if column[0] <= 0.0 || !column[0].is_finite() {
-                return Err(Error::new(if !column[0].is_finite() {
-                    "nonfinite Cholesky factor"
-                } else {
-                    "nonpositive Cholesky pivot"
-                }));
-            }
-            if column[1..].iter().any(|x| !x.is_finite()) {
-                return Err(Error::new("nonfinite Cholesky factor"));
-            }
-        }
-        Ok(Self { l })
+        Ok(Self { l, threads })
     }
     pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
         if b.len() != self.l.nrows() {
@@ -319,15 +297,29 @@ impl SpdFactor {
         }
         #[cfg(not(feature = "native-lapack"))]
         {
-            colmat::linalg::triangular_solve::solve_lower_triangular_in_place(
-                self.l.as_ref(),
-                rhs.as_mut(),
-                colmat::Par::Seq,
-            );
-            colmat::linalg::triangular_solve::solve_upper_triangular_in_place(
-                self.l.as_ref().transpose(),
-                rhs.as_mut(),
-                colmat::Par::Seq,
+            // A single RHS streams the factor. Only the largest systems in
+            // the Schur benchmarks amortize splitting this work two ways.
+            let width = if rhs.ncols() == 1 {
+                self.threads.min(2)
+            } else {
+                self.threads
+            };
+            crate::parallel::with_par(
+                width,
+                (rhs.ncols() == 1 && rhs.nrows() >= 2560)
+                    || (rhs.ncols() >= 4 && rhs.nrows() >= 128),
+                |mut par| {
+                    colmat::linalg::triangular_solve::solve_lower_triangular_in_place(
+                        self.l.as_ref(),
+                        rhs.as_mut(),
+                        par.reborrow(),
+                    );
+                    colmat::linalg::triangular_solve::solve_upper_triangular_in_place(
+                        self.l.as_ref().transpose(),
+                        rhs.as_mut(),
+                        par,
+                    );
+                },
             );
             Ok(())
         }
@@ -335,11 +327,13 @@ impl SpdFactor {
     pub fn inverse_lower(&self) -> Result<Matrix> {
         let n = self.l.nrows();
         let mut out = Matrix::identity(n, n);
-        colmat::linalg::triangular_solve::solve_lower_triangular_in_place(
-            self.l.as_ref(),
-            out.as_mut(),
-            colmat::Par::Seq,
-        );
+        crate::parallel::with_par(self.threads, n >= 128, |par| {
+            colmat::linalg::triangular_solve::solve_lower_triangular_in_place(
+                self.l.as_ref(),
+                out.as_mut(),
+                par,
+            );
+        });
         check_finite(&out)?;
         Ok(out)
     }
@@ -378,6 +372,26 @@ mod owned_factor_tests {
     }
 
     #[test]
+    fn internal_factor_reuses_poisoned_upper_storage_and_solves_from_lower() {
+        let mut a = nontrivial_spd(17);
+        let rhs: Vec<_> = (0..17).map(|i| (0..17).map(|j| a[(i, j)]).sum()).collect();
+        for j in 0..17 {
+            a.col_as_slice_mut(j)[..j].fill(f64::NAN);
+        }
+        let ptr = a.as_ptr();
+        let factor = SpdFactor::from_checked_lower_owned_with_threads(a, 4).unwrap();
+        assert_eq!(ptr, factor.lower().as_ptr());
+        assert!(
+            factor
+                .solve(&rhs)
+                .unwrap()
+                .iter()
+                .all(|x| (x - 1.0).abs() < 1e-12)
+        );
+        assert!(factor.lower()[(0, 16)].is_nan());
+    }
+
+    #[test]
     fn lower_triangle_factor_ignores_upper_and_validates_lower() {
         let original = nontrivial_spd(7);
         let mut lower = original.clone();
@@ -404,14 +418,12 @@ mod owned_factor_tests {
     }
 
     #[test]
-    fn public_owned_factor_checks_both_triangles_and_preserves_native_allocation() {
+    fn public_owned_factor_checks_both_triangles_and_preserves_allocation() {
         let a = nontrivial_spd(7);
-        #[cfg(feature = "native-lapack")]
         let allocation = a.as_ptr();
         let rhs: Vec<_> = (0..7).map(|i| (i as f64 - 2.0) / 3.0).collect();
         let original = a.clone();
         let factor = SpdFactor::new_owned(a).unwrap();
-        #[cfg(feature = "native-lapack")]
         assert_eq!(factor.lower().as_ptr(), allocation);
         let x = factor.solve(&rhs).unwrap();
         for i in 0..7 {
@@ -435,14 +447,12 @@ mod owned_factor_tests {
             let original = a.clone();
             let borrowed = SpdFactor::new(&a).unwrap();
             let input = a.clone();
-            #[cfg(feature = "native-lapack")]
             let allocation = input.as_ptr();
             let owned = SpdFactor::from_checked_symmetric_owned(input).unwrap();
-            #[cfg(feature = "native-lapack")]
             assert_eq!(
                 owned.lower().as_ptr(),
                 allocation,
-                "native factor must not clone"
+                "owned factor must not clone"
             );
             for j in 0..n {
                 for i in 0..n {
@@ -470,7 +480,6 @@ mod owned_factor_tests {
                 }
             }
             let mut recycled = owned.into_matrix();
-            #[cfg(feature = "native-lapack")]
             assert_eq!(recycled.as_ptr(), allocation);
             // Assembly overwrites both triangles before reusing the factor.
             for j in 0..n {
@@ -479,7 +488,6 @@ mod owned_factor_tests {
                 }
             }
             let refreshed = SpdFactor::from_checked_symmetric_owned(recycled).unwrap();
-            #[cfg(feature = "native-lapack")]
             assert_eq!(refreshed.lower().as_ptr(), allocation);
             let again = refreshed.solve_matrix(&rhs).unwrap();
             for j in 0..3 {

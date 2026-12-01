@@ -37,7 +37,7 @@ Problem JSON follows [the canonical input format](input-format.md). The engines 
 | `chordal_decomposition` | `false` | Reserved; setting `true` is rejected by all engines |
 | `block_schur` | `true` | Block Schur KKT for eligible `ipm` Gram models (falls back to QDLDL automatically) |
 | `block_schur_bytes` | omitted | Optional Schur matrix byte cap for `ipm` with `block_schur: true` |
-| `num_threads` | `1` | Positive integer; outer block-Schur thread count for `ipm` |
+| `num_threads` | `1` | Positive CPU thread budget for Schur, equality QR, and PSD kernels |
 | `verbose` | `false` | Print per-iteration IPM progress table to stderr (`ipm` only) |
 
 `{}` selects defaults. Unknown or duplicate fields, wrong types, malformed JSON, and invalid limits return errors. Native BLAS threading is controlled via process environment variables before loading the library. This interface does not supply process isolation, asynchronous cancellation, or an external RSS supervisor.

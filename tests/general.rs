@@ -98,6 +98,17 @@ fn limits_and_invalid_settings() {
         0,
         &[(1, 0, -std::f64::consts::SQRT_2)],
     );
+    assert_eq!(GeneralSettings::default().num_threads, 1);
+    assert!(
+        solve(
+            &p,
+            &GeneralSettings {
+                num_threads: 0,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
     assert_eq!(
         solve(
             &p,
@@ -412,27 +423,30 @@ fn block_schur_preserves_gram_feasibility_near_boundary() {
     let p =
         CanonicalProblem::from_json(include_str!("fixtures/nctssos-pauli-8-antiunitary-ts.json"))
             .unwrap();
-    let settings = GeneralSettings {
-        tolerance: 1e-10,
-        block_schur: true,
-        ..GeneralSettings::default()
-    };
-    let result = solve(&p, &settings).unwrap();
-    assert_eq!(result.status, "solved", "{:?}", result.internal_errors);
-    assert_eq!(result.kkt_backend, "block-schur");
-    assert!(result.primal_cone_violation.unwrap() <= 1e-10);
-    assert!(result.dual_cone_violation.unwrap() <= 1e-10);
-    let residuals = result.internal_errors.unwrap();
-    for residual in [
-        residuals.primal_affine,
-        residuals.dual_affine,
-        residuals.relative_gap,
-        residuals.complementarity,
-    ] {
-        assert!(residual.is_finite() && residual <= 1e-10, "{residual}");
+    for num_threads in [1, 4] {
+        let settings = GeneralSettings {
+            num_threads,
+            tolerance: 1e-10,
+            block_schur: true,
+            ..GeneralSettings::default()
+        };
+        let result = solve(&p, &settings).unwrap();
+        assert_eq!(result.status, "solved", "{:?}", result.internal_errors);
+        assert_eq!(result.kkt_backend, "block-schur");
+        assert!(result.primal_cone_violation.unwrap() <= 1e-10);
+        assert!(result.dual_cone_violation.unwrap() <= 1e-10);
+        let residuals = result.internal_errors.unwrap();
+        for residual in [
+            residuals.primal_affine,
+            residuals.dual_affine,
+            residuals.relative_gap,
+            residuals.complementarity,
+        ] {
+            assert!(residual.is_finite() && residual <= 1e-10, "{residual}");
+        }
+        assert!((result.primal_objective.unwrap() - 6.96).abs() <= 1e-9);
+        assert!((result.dual_objective.unwrap() - 6.96).abs() <= 1e-9);
     }
-    assert!((result.primal_objective.unwrap() - 6.96).abs() <= 1e-9);
-    assert!((result.dual_objective.unwrap() - 6.96).abs() <= 1e-9);
 }
 
 #[test]
@@ -643,4 +657,77 @@ fn block_schur_falls_back_for_overlapping_supports_and_affine_offsets() {
         );
         assert!((result.primal_objective.unwrap() - expected).abs() < 1e-8);
     }
+}
+
+/// Minimize 1 - X[0,0] on the trace-one spectrahedron.
+fn trace_one_psd(side: usize) -> CanonicalProblem {
+    let width = side * (side + 1) / 2;
+    let mut b = vec![0.0; 1 + width];
+    b[0] = 1.0;
+    let mut c = vec![0.0; width];
+    let mut entries = Vec::new();
+    for j in 0..side {
+        for i in 0..=j {
+            let k = j * (j + 1) / 2 + i;
+            if i == j {
+                entries.push((0, k, 1.0));
+                c[k] = f64::from(j != 0);
+            }
+            let scale = if i == j {
+                1.0
+            } else {
+                std::f64::consts::SQRT_2
+            };
+            entries.push((1 + k, k, -scale));
+        }
+    }
+    let mut p = problem(b, c, vec![side as i64], 1, &entries);
+    p.objective_offset = 0.0;
+    p
+}
+
+#[test]
+fn real_schur_continues_after_scaled_solution_fails_complementarity() {
+    let p = trace_one_psd(48);
+    let tolerance = 1e-7;
+    let result = solve(
+        &p,
+        &GeneralSettings {
+            tolerance,
+            ..block_settings()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.kkt_backend, "block-schur");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|s| s.contains("rejected the first native candidate"))
+    );
+    assert_eq!(result.status, "solved");
+    assert!(result.internal_errors.unwrap().complementarity <= tolerance);
+    assert!(result.primal_objective.unwrap().abs() <= tolerance);
+}
+
+#[test]
+fn large_real_psd_solutions_agree_across_thread_budgets() {
+    let p = trace_one_psd(64);
+    let mut objectives = Vec::new();
+    for num_threads in [1, 4] {
+        let s = solve(
+            &p,
+            &GeneralSettings {
+                tolerance: 1e-7,
+                num_threads,
+                ..block_settings()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.kkt_backend, "block-schur");
+        assert_eq!(s.status, "solved");
+        assert!((s.x[0] - 1.0).abs() <= 1e-6);
+        objectives.push(s.primal_objective.unwrap());
+    }
+    assert!((objectives[0] - objectives[1]).abs() < 1e-7);
 }

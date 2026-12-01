@@ -8,7 +8,7 @@ Available as a Rust library (`hermiferro`), standalone CLI, and C ABI shared lib
 - **Native complex Hermitian PSD cone (no realification):** Solves `n x n` Hermitian blocks directly in Nesterov-Todd scaling and Schur assembly instead of embedding them as `2n x 2n` real symmetric matrices (which inflates matrix storage 4x and dense factorization work up to 8x in real-only solvers).
 - **Matrix-free block-Schur KKT with factored NT congruence:** Avoids forming explicit `O(n^4)` Kronecker scaling blocks inside the KKT matrix, evaluating `R (R^H X R) R^H` directly with automatic sparse/dense Cholesky selection and automatic fallback to compensated sparse QDLDL + Bunch-Kaufman `LBL^T` on general affine SDPs.
 - **Unified symmetric-cone HSD-IPM with checked certificates:** One solver handles real PSD, complex Hermitian PSD, nonnegative, and second-order cones (SOC) with Gondzio centrality correction. Every returned point and Farkas infeasibility certificate is verified against the unscaled original problem data before reporting `solved`.
-- **Pure Rust, ~2 MiB footprint, zero mandatory system BLAS:** Builds out of the box on pure-Rust `colmat` with zero git dependencies. Optional `--features native-lapack` links macOS Accelerate or Linux LP64 OpenBLAS for faster large-block factorizations and eigensolves.
+- **Pure Rust, zero mandatory system BLAS:** Builds out of the box on pure-Rust `colmat` with zero git dependencies. Set `--threads` to parallelize PSD operations and Schur assembly and factorization. Optional `--features native-lapack` links macOS Accelerate or Linux LP64 OpenBLAS for faster large-block factorizations and eigensolves.
 
 ## Benchmarks
 
@@ -66,7 +66,7 @@ hermiferro solve examples/fixtures/trace-2x2.json
 ### C ABI and optional native LAPACK
 
 ```sh
-# Portable pure-Rust shared library (~2 MiB, no system BLAS needed)
+# Portable pure-Rust shared library (no system BLAS needed)
 cargo build --release --locked --features ffi
 
 # Optional system LAPACK (Accelerate on macOS, LP64 OpenBLAS on Linux)

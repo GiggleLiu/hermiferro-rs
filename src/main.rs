@@ -26,7 +26,7 @@ SOLVE OPTIONS:
   --max-iterations N    Solver iteration limit (default: 200).
   --block-schur BOOL    Use block Schur for eligible ipm Gram models (default: true).
   --block-schur-mib N   Dense Schur allocation limit in MiB (default: 512).
-  --threads N           Worker threads for ipm block-Schur assembly (default: 1).
+  --threads N           CPU thread budget for ipm cone and Schur operations (default: 1).
   --verbose BOOL        Print per-iteration IPM progress to stderr (default: false).
 
 A returned iteration_limit/time_limit or numerical termination status exits 0;

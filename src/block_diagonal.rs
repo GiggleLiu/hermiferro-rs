@@ -86,6 +86,15 @@ impl PsdBlockDiagonal {
 
     /// Apply all block congruences, reusing the matrices allocated by `identity`.
     pub fn apply(&mut self, input: &[f64], output: &mut [f64]) -> Result<()> {
+        self.apply_with_threads(input, output, 1)
+    }
+
+    pub(crate) fn apply_with_threads(
+        &mut self,
+        input: &[f64],
+        output: &mut [f64],
+        threads: usize,
+    ) -> Result<()> {
         let width = *self.offsets.last().unwrap();
         if input.len() != width || output.len() != width {
             return Err(Error::new("PSD operator dimension mismatch"));
@@ -108,22 +117,24 @@ impl PsdBlockDiagonal {
                     k += 1;
                 }
             }
-            colmat::linalg::matmul::matmul(
-                gx.as_mut(),
-                colmat::Accum::Replace,
-                g.as_ref(),
-                x.as_ref(),
-                1.0,
-                colmat::Par::Seq,
-            );
-            colmat::linalg::matmul::matmul(
-                gxg.as_mut(),
-                colmat::Accum::Replace,
-                gx.as_ref(),
-                g.as_ref(),
-                1.0,
-                colmat::Par::Seq,
-            );
+            crate::parallel::with_psd_par(threads, n, |mut par| {
+                colmat::linalg::matmul::matmul(
+                    gx.as_mut(),
+                    colmat::Accum::Replace,
+                    g.as_ref(),
+                    x.as_ref(),
+                    1.0,
+                    par.reborrow(),
+                );
+                colmat::linalg::matmul::matmul(
+                    gxg.as_mut(),
+                    colmat::Accum::Replace,
+                    gx.as_ref(),
+                    g.as_ref(),
+                    1.0,
+                    par,
+                );
+            });
             crate::linalg::check_finite(gxg)?;
             k = self.offsets[b];
             for j in 0..n {

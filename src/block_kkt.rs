@@ -164,7 +164,8 @@ impl BlockKktBackend {
                 dense_lower.saturating_mul(SPARSE_DENSITY_NUMERATOR) / SPARSE_DENSITY_DENOMINATOR,
             );
             if let Some(col_rows) = assembler.row_cooccurrence(abort_nnz)
-                && let Ok(solver) = SparseSchurSolver::try_new(eq, &col_rows, max_schur_bytes)
+                && let Ok(solver) =
+                    SparseSchurSolver::try_new(eq, &col_rows, max_schur_bytes, threads)
                 && (!dense_fits || (eq >= 128 && solver.nnz_l().saturating_mul(4) < dense_lower))
             {
                 sparse_selected = Some(solver);
@@ -297,7 +298,10 @@ impl SchurBackend for BlockKktBackend {
                 )?;
                 if eq > 0 {
                     let schur = buffer.take().expect("assembled Schur buffer");
-                    *factor = Some(SpdFactor::from_checked_lower_owned(schur)?);
+                    *factor = Some(SpdFactor::from_checked_lower_owned_with_threads(
+                        schur,
+                        self.threads,
+                    )?);
                 }
             }
             SchurStorage::Sparse(sparse) => {
@@ -334,7 +338,7 @@ impl SchurBackend for BlockKktBackend {
     }
 
     fn apply_scaling(&mut self, x: &[f64], out: &mut [f64]) -> Result<()> {
-        self.scaling.apply(x, out)
+        self.scaling.apply_with_threads(x, out, self.threads)
     }
 
     fn solver_info(&self) -> LinearSolverInfo {

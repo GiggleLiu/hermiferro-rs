@@ -192,7 +192,42 @@ impl SparseSchur {
         for j in 0..self.m {
             out.col_as_slice_mut(j)[j..].fill(0.0);
         }
-        let workers = threads.max(1);
+        // Each worker scans row supports and starts a sequential contraction.
+        // Keep a few hundred output columns per worker on modest Schur systems.
+        let workers = threads.max(1).min(self.m.div_ceil(256).max(2));
+        // Many small blocks often share equality rows. Assign columns to
+        // workers so no contribution needs a lock or a second dense matrix.
+        if workers > 1
+            && self.m >= 128
+            && self.blocks.len() >= 4
+            && self.blocks.iter().all(|b| b.side < 16)
+        {
+            return crate::parallel::dense_columns(out, workers, |first, mut panel| {
+                let cols = first..first + panel.ncols();
+                for (block, &w) in self.blocks.iter().zip(blocks) {
+                    for (q, (j, b)) in block.singletons.iter().enumerate() {
+                        if cols.contains(j) {
+                            let mut col = panel.as_mut().col_mut(*j - first);
+                            for (i, a) in &block.singletons[q..] {
+                                let coef = a.value * b.value;
+                                col[*i] += 2.0
+                                    * (coef * w[(a.row, b.row)] * w[(a.col, b.col)]
+                                        + coef * w[(a.row, b.col)] * w[(a.col, b.row)]);
+                            }
+                        }
+                    }
+                    general_pairs(block, w, cols.clone(), |i, j, value| {
+                        panel[(i, j - first)] += value;
+                        Ok(())
+                    })?;
+                }
+                for j in 0..panel.ncols() {
+                    let col = panel.as_ref().col(j).try_as_col_major().unwrap().as_slice();
+                    crate::finite(&col[first + j..], "Schur contraction")?;
+                }
+                Ok(())
+            });
+        }
         for (block, &w) in self.blocks.iter().zip(blocks) {
             let n_sing = block.singletons.len();
             if workers > 1 && n_sing >= 128 {
@@ -265,52 +300,12 @@ impl SparseSchur {
                 }
             }
             if !block.rows.is_empty() && block.side >= 16 && (n_sing + block.rows.len()) >= 32 {
-                accumulate_general_via_gemm(block, w, out);
+                accumulate_general_via_gemm(block, w, out, workers);
             } else {
-                for (i, a) in &block.singletons {
-                    for (j, entries) in &block.rows {
-                        let mut value = 0.0;
-                        for b in entries {
-                            let coefficient = a.value * b.value;
-                            value += if b.row == b.col {
-                                2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
-                            } else {
-                                2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
-                                    + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
-                            };
-                        }
-                        let (row, col) = ((*i).max(*j), (*i).min(*j));
-                        out[(row, col)] += value;
-                    }
-                }
-                for (p, (i, ai)) in block.rows.iter().enumerate() {
-                    for (j, aj) in &block.rows[..=p] {
-                        let mut value = 0.0;
-                        for a in ai {
-                            for b in aj {
-                                let coefficient = a.value * b.value;
-                                let contraction = match (a.row == a.col, b.row == b.col) {
-                                    (true, true) => {
-                                        coefficient * w[(a.row, b.row)] * w[(a.row, b.row)]
-                                    }
-                                    (true, false) => {
-                                        2.0 * (coefficient * w[(a.row, b.row)] * w[(a.row, b.col)])
-                                    }
-                                    (false, true) => {
-                                        2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
-                                    }
-                                    (false, false) => {
-                                        2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
-                                            + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
-                                    }
-                                };
-                                value += contraction;
-                            }
-                        }
-                        let (row, col) = ((*i).max(*j), (*i).min(*j));
-                        out[(row, col)] += value;
-                    }
-                }
+                general_pairs(block, w, 0..self.m, |i, j, v| {
+                    out[(i, j)] += v;
+                    Ok(())
+                })?;
             }
         }
         for j in 0..self.m {
@@ -365,62 +360,25 @@ impl SparseSchur {
                 return Err(Error::new("Schur scaling side mismatch"));
             }
         }
-        sparse.clear_values();
-        for (block, w) in self.blocks.iter().zip(blocks) {
-            for q in 0..block.singletons.len() {
-                let (j, b) = &block.singletons[q];
-                let w_br = w.col_as_slice(b.row);
-                let w_bc = w.col_as_slice(b.col);
-                let b_val = 2.0 * b.value;
-                sparse.with_col(*j, |col| {
-                    for (i, a) in &block.singletons[q..] {
-                        let coeff = a.value * b_val;
-                        col[*i] += coeff * (w_br[a.row] * w_bc[a.col] + w_bc[a.row] * w_br[a.col]);
-                    }
-                });
-            }
-            for (i, a) in &block.singletons {
-                for (j, entries) in &block.rows {
-                    let mut value = 0.0;
-                    for b in entries {
-                        let coefficient = a.value * b.value;
-                        value += if b.row == b.col {
-                            2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
-                        } else {
-                            2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
-                                + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
-                        };
-                    }
-                    sparse.add_entry(*i, *j, value)?;
-                }
-            }
-            for (p, (i, ai)) in block.rows.iter().enumerate() {
-                for (j, aj) in &block.rows[..=p] {
-                    let mut value = 0.0;
-                    for a in ai {
-                        for b in aj {
-                            let coefficient = a.value * b.value;
-                            let contraction = match (a.row == a.col, b.row == b.col) {
-                                (true, true) => coefficient * w[(a.row, b.row)] * w[(a.row, b.row)],
-                                (true, false) => {
-                                    2.0 * (coefficient * w[(a.row, b.row)] * w[(a.row, b.col)])
-                                }
-                                (false, true) => {
-                                    2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
-                                }
-                                (false, false) => {
-                                    2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
-                                        + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
-                                }
-                            };
-                            value += contraction;
+        sparse.assemble(|mut panel| {
+            for (block, w) in self.blocks.iter().zip(blocks) {
+                for q in 0..block.singletons.len() {
+                    let (j, b) = &block.singletons[q];
+                    let w_br = w.col_as_slice(b.row);
+                    let w_bc = w.col_as_slice(b.col);
+                    let b_val = 2.0 * b.value;
+                    panel.with_col(*j, |col| {
+                        for (i, a) in &block.singletons[q..] {
+                            let coeff = a.value * b_val;
+                            col[*i] +=
+                                coeff * (w_br[a.row] * w_bc[a.col] + w_bc[a.row] * w_br[a.col]);
                         }
-                    }
-                    sparse.add_entry(*i, *j, value)?;
+                    });
                 }
+                general_pairs(block, w, panel.range(), |i, j, v| panel.add_entry(i, j, v))?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn assemble_matrix_refs_into<'a, const LOWER_ONLY: bool>(
@@ -539,7 +497,127 @@ fn accumulate_singleton_col(
     }
 }
 
-fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix) {
+fn general_pairs(
+    block: &Block,
+    w: &Matrix,
+    cols: std::ops::Range<usize>,
+    mut add: impl FnMut(usize, usize, f64) -> Result<()>,
+) -> Result<()> {
+    for (i, a) in &block.singletons {
+        for (j, entries) in &block.rows {
+            let col = (*i).min(*j);
+            if !cols.contains(&col) {
+                continue;
+            }
+            let mut value = 0.0;
+            for b in entries {
+                let coefficient = a.value * b.value;
+                value += if b.row == b.col {
+                    2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
+                } else {
+                    2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
+                        + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
+                };
+            }
+            add((*i).max(*j), col, value)?;
+        }
+    }
+    for (p, (i, ai)) in block.rows.iter().enumerate() {
+        for (j, aj) in &block.rows[..=p] {
+            let col = (*i).min(*j);
+            if !cols.contains(&col) {
+                continue;
+            }
+            let mut value = 0.0;
+            for a in ai {
+                for b in aj {
+                    let coefficient = a.value * b.value;
+                    let contraction = match (a.row == a.col, b.row == b.col) {
+                        (true, true) => coefficient * w[(a.row, b.row)] * w[(a.row, b.row)],
+                        (true, false) => {
+                            2.0 * (coefficient * w[(a.row, b.row)] * w[(a.row, b.col)])
+                        }
+                        (false, true) => {
+                            2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
+                        }
+                        (false, false) => {
+                            2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
+                                + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
+                        }
+                    };
+                    value += contraction;
+                }
+            }
+            add((*i).max(*j), col, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix, workers: usize) {
+    let rows = block.rows.len();
+    let scatter = |out: &mut Matrix, p: usize, values: &[f64]| {
+        let j = block.rows[p].0;
+        let (singleton, general) = values.split_at(block.singletons.len());
+        for (&value, &(i, _)) in singleton.iter().zip(&block.singletons) {
+            out[(i.max(j), i.min(j))] += value;
+        }
+        let column = out.col_as_slice_mut(j);
+        for (&value, &(i, _)) in general.iter().zip(&block.rows[p..]) {
+            column[i] += value;
+        }
+    };
+    let width = rows + block.singletons.len();
+    if workers <= 1 || rows < 4 {
+        general_contractions(block, w, 0..rows, |p, values| scatter(out, p, values));
+        return;
+    }
+    // General rows can update the same singleton column. Compute batches
+    // independently, then scatter in row order with bounded extra storage.
+    let mut start = 0;
+    while start < rows {
+        let mut end = start + 1;
+        let mut entries = width - start;
+        while end < rows && entries + (width - end) <= 512 * 1024 {
+            entries += width - end;
+            end += 1;
+        }
+        let chunk = (end - start).div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for first in (start..end).step_by(chunk) {
+                let last = end.min(first + chunk);
+                jobs.push((
+                    first..last,
+                    scope.spawn(move || {
+                        let mut values = Vec::with_capacity((first..last).map(|p| width - p).sum());
+                        general_contractions(block, w, first..last, |_, row| {
+                            values.extend_from_slice(row)
+                        });
+                        values
+                    }),
+                ));
+            }
+            for (range, job) in jobs {
+                let values = job.join().unwrap();
+                let mut rest = values.as_slice();
+                for p in range {
+                    let (row, tail) = rest.split_at(width - p);
+                    scatter(out, p, row);
+                    rest = tail;
+                }
+            }
+        });
+        start = end;
+    }
+}
+
+fn general_contractions(
+    block: &Block,
+    w: &Matrix,
+    range: std::ops::Range<usize>,
+    mut emit: impl FnMut(usize, &[f64]),
+) {
     let side = block.side;
     let mut slot = vec![usize::MAX; side];
     let mut touched = Vec::with_capacity(side);
@@ -547,10 +625,11 @@ fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix) {
     let mut vt_buf = Vec::new();
     let mut m_buf = vec![0.0; side * side];
 
-    for (p, (j, entries)) in block.rows.iter().enumerate() {
-        if entries.is_empty() {
-            continue;
-        }
+    let mut values = Vec::with_capacity(block.rows.len() + block.singletons.len());
+    for p in range {
+        values.clear();
+        let entries = &block.rows[p].1;
+
         for e in entries {
             if slot[e.row] == usize::MAX {
                 slot[e.row] = touched.len();
@@ -601,26 +680,22 @@ fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix) {
             Par::Seq,
         );
 
-        let split = block.singletons.partition_point(|(i, _)| *i < *j);
-        for (i, a) in &block.singletons[..split] {
-            out[(*j, *i)] += 2.0 * a.value * m_buf[a.row + a.col * side];
+        for (_, a) in &block.singletons {
+            values.push(2.0 * a.value * m_buf[a.row + a.col * side]);
         }
-        let col_j = out.col_as_slice_mut(*j);
-        for (i, a) in &block.singletons[split..] {
-            col_j[*i] += 2.0 * a.value * m_buf[a.row + a.col * side];
-        }
-        for (i, ai) in &block.rows[p..] {
+        for (_, ai) in &block.rows[p..] {
             let mut value = 0.0;
             for a in ai {
-                let m_val = m_buf[a.row + a.col * side];
+                let m = m_buf[a.row + a.col * side];
                 value += if a.row == a.col {
-                    a.value * m_val
+                    a.value * m
                 } else {
-                    2.0 * a.value * m_val
+                    2.0 * a.value * m
                 };
             }
-            col_j[*i] += value;
+            values.push(value);
         }
+        emit(p, &values);
     }
 }
 

@@ -132,6 +132,22 @@ pub struct IpmSettings {
     pub candidate_check_tol: Option<f64>,
 }
 
+/// Keep the execution budget separate from the fields of the public settings
+/// struct so callers can still construct it with an exhaustive struct literal.
+pub(crate) struct ThreadedIpmSettings {
+    settings: IpmSettings,
+    num_threads: usize,
+}
+
+impl IpmSettings {
+    pub(crate) fn with_threads(self, num_threads: usize) -> ThreadedIpmSettings {
+        ThreadedIpmSettings {
+            settings: self,
+            num_threads,
+        }
+    }
+}
+
 impl Default for IpmSettings {
     fn default() -> Self {
         Self {
@@ -939,10 +955,30 @@ impl IpmSolver {
         cones: &[ConeSpec],
         settings: IpmSettings,
     ) -> Result<Self, String> {
-        Self::new_with_kkt_solver(q, a, b, cones, settings, false, |data, composite, cfg| {
-            let direct = DirectLdlKktSolver::new(&data.a, composite, cfg)?;
-            Ok(Box::new(direct))
-        })
+        Self::new_with_threads(q, a, b, cones, settings, 1)
+    }
+
+    /// Construct a direct sparse KKT solver with a positive CPU thread budget.
+    pub fn new_with_threads(
+        q: &[f64],
+        a: &CscMatrix,
+        b: &[f64],
+        cones: &[ConeSpec],
+        settings: IpmSettings,
+        num_threads: usize,
+    ) -> Result<Self, String> {
+        Self::new_with_kkt_solver(
+            q,
+            a,
+            b,
+            cones,
+            settings.with_threads(num_threads),
+            false,
+            |data, composite, cfg| {
+                let direct = DirectLdlKktSolver::new(&data.a, composite, cfg)?;
+                Ok(Box::new(direct))
+            },
+        )
     }
 
     /// Construct a solver with a custom reduced KKT backend built over the equilibrated data.
@@ -951,7 +987,7 @@ impl IpmSolver {
         a: &CscMatrix,
         b: &[f64],
         cones: &[ConeSpec],
-        settings: IpmSettings,
+        execution: ThreadedIpmSettings,
         implicit_psd: bool,
         build_kkt: impl FnOnce(
             &ProblemData,
@@ -959,8 +995,15 @@ impl IpmSolver {
             &IpmSettings,
         ) -> Result<Box<dyn KktSolver>, String>,
     ) -> Result<Self, String> {
+        let ThreadedIpmSettings {
+            settings,
+            num_threads,
+        } = execution;
+        if num_threads == 0 {
+            return Err("num_threads must be positive".into());
+        }
         let mut data = ProblemData::new(q, a, b, cones, &settings);
-        let composite = CompositeCone::new(&data.cones, implicit_psd);
+        let composite = CompositeCone::with_threads(&data.cones, implicit_psd, num_threads);
         if composite.numel() != data.m {
             return Err(format!(
                 "cone dimension {} does not match constraint rows {}",

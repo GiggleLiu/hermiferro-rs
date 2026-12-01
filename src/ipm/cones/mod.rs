@@ -129,22 +129,48 @@ pub(crate) struct CompositeCone {
     pub(crate) ranges: Vec<Range<usize>>,
     degree: usize,
     numel: usize,
+    groups: Vec<usize>,
 }
 
 impl CompositeCone {
+    #[cfg(test)]
     pub(crate) fn new(specs: &[ConeSpec], implicit_psd: bool) -> Self {
+        Self::with_threads(specs, implicit_psd, 1)
+    }
+
+    pub(crate) fn with_threads(specs: &[ConeSpec], implicit_psd: bool, threads: usize) -> Self {
+        let threads = crate::parallel::worker_count(threads);
+        let groups = if threads > 1 {
+            crate::parallel::block_groups(
+                specs.iter().map(|spec| match spec {
+                    ConeSpec::RealPsd(n) | ConeSpec::HermitianPsd(n) if *n > 1 => {
+                        n.saturating_pow(3)
+                    }
+                    _ => 0,
+                }),
+                threads,
+            )
+        } else {
+            Vec::new()
+        };
+        let inner_threads = if groups.is_empty() { threads } else { 1 };
         let mut cones = Vec::with_capacity(specs.len());
         let mut ranges = Vec::with_capacity(specs.len());
         let mut offset = 0usize;
         let mut degree = 0usize;
         for &spec in specs {
-            let block = match spec {
+            let mut block = match spec {
                 ConeSpec::Zero(d) => ConeBlock::Zero(d),
                 ConeSpec::Nonnegative(d) => ConeBlock::Nonnegative(NonnegativeCone::new(d)),
                 ConeSpec::SecondOrder(d) => ConeBlock::SecondOrder(SecondOrderCone::new(d)),
                 ConeSpec::RealPsd(n) => ConeBlock::RealPsd(RealPsdCone::new(n, implicit_psd)),
                 ConeSpec::HermitianPsd(n) => ConeBlock::HermitianPsd(HermitianPsdCone::new(n)),
             };
+            match &mut block {
+                ConeBlock::RealPsd(c) => c.threads = inner_threads,
+                ConeBlock::HermitianPsd(c) => c.threads = inner_threads,
+                _ => {}
+            }
             let len = block.numel();
             degree += block.degree();
             ranges.push(offset..offset + len);
@@ -156,7 +182,55 @@ impl CompositeCone {
             ranges,
             degree,
             numel: offset,
+            groups,
         }
+    }
+
+    /// Each worker owns consecutive cones and the corresponding segments of
+    /// every output. Input ranges remain in the original row coordinates.
+    fn fold_blocks<const N: usize, T: Send + Sync + Copy>(
+        &mut self,
+        mut outputs: [&mut [f64]; N],
+        initial: T,
+        combine: impl Fn(T, T) -> T,
+        op: impl Fn(T, &mut ConeBlock, Range<usize>, [&mut [f64]; N]) -> T + Sync,
+    ) -> T {
+        let run =
+            |cones: &mut [ConeBlock], ranges: &[Range<usize>], mut outputs: [&mut [f64]; N]| {
+                let mut acc = initial;
+                for (cone, rng) in cones.iter_mut().zip(ranges) {
+                    let parts = outputs
+                        .each_mut()
+                        .map(|buf| buf.split_off_mut(..rng.len()).unwrap());
+                    acc = op(acc, cone, rng.clone(), parts);
+                }
+                acc
+            };
+        if self.groups.is_empty() {
+            return run(&mut self.cones, &self.ranges, outputs);
+        }
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(self.groups.len() - 1);
+            let mut cones = self.cones.as_mut_slice();
+            let mut ranges = self.ranges.as_slice();
+            for &count in &self.groups[..self.groups.len() - 1] {
+                let (group, rest) = cones.split_at_mut(count);
+                cones = rest;
+                let (rows, rest) = ranges.split_at(count);
+                ranges = rest;
+                let width = rows[count - 1].end - rows[0].start;
+                let parts = outputs
+                    .each_mut()
+                    .map(|buf| buf.split_off_mut(..width).unwrap());
+                let run = &run;
+                workers.push(scope.spawn(move || run(group, rows, parts)));
+            }
+            let tail = run(cones, ranges, outputs);
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .fold(tail, combine)
+        })
     }
 
     pub(crate) fn degree(&self) -> usize {
@@ -253,34 +327,35 @@ impl CompositeCone {
     }
 
     pub(crate) fn update_scaling(&mut self, s: &[f64], z: &[f64]) -> bool {
-        for (cone, rng) in self.cones.iter_mut().zip(&self.ranges) {
-            let ss = &s[rng.clone()];
-            let zs = &z[rng.clone()];
-            let ok = match cone {
-                ConeBlock::Zero(_) => true,
-                ConeBlock::Nonnegative(c) => {
-                    let mut valid = true;
-                    for ((lam, w), (&si, &zi)) in
-                        c.lambda.iter_mut().zip(&mut c.w).zip(ss.iter().zip(zs))
-                    {
-                        if !si.is_finite() || !zi.is_finite() || si <= 0.0 || zi <= 0.0 {
-                            valid = false;
-                            break;
+        self.fold_blocks(
+            [],
+            true,
+            |a, b| a && b,
+            |ok, cone, rng, []| {
+                let ss = &s[rng.clone()];
+                let zs = &z[rng.clone()];
+                ok && match cone {
+                    ConeBlock::Zero(_) => true,
+                    ConeBlock::Nonnegative(c) => {
+                        let mut valid = true;
+                        for ((lam, w), (&si, &zi)) in
+                            c.lambda.iter_mut().zip(&mut c.w).zip(ss.iter().zip(zs))
+                        {
+                            if !si.is_finite() || !zi.is_finite() || si <= 0.0 || zi <= 0.0 {
+                                valid = false;
+                                break;
+                            }
+                            *lam = (si * zi).sqrt();
+                            *w = (si / zi).sqrt();
                         }
-                        *lam = (si * zi).sqrt();
-                        *w = (si / zi).sqrt();
+                        valid
                     }
-                    valid
+                    ConeBlock::SecondOrder(c) => c.update_scaling(ss, zs),
+                    ConeBlock::RealPsd(c) => c.update_scaling(ss, zs),
+                    ConeBlock::HermitianPsd(c) => c.update_scaling(ss, zs),
                 }
-                ConeBlock::SecondOrder(c) => c.update_scaling(ss, zs),
-                ConeBlock::RealPsd(c) => c.update_scaling(ss, zs),
-                ConeBlock::HermitianPsd(c) => c.update_scaling(ss, zs),
-            };
-            if !ok {
-                return false;
-            }
-        }
-        true
+            },
+        )
     }
 
     pub(crate) fn get_hs(&self, hs_blocks: &mut [f64]) {
@@ -301,21 +376,25 @@ impl CompositeCone {
     }
 
     pub(crate) fn mul_hs(&mut self, y: &mut [f64], x: &[f64]) {
-        for (cone, rng) in self.cones.iter_mut().zip(&self.ranges) {
-            let ys = &mut y[rng.clone()];
-            let xs = &x[rng.clone()];
-            match cone {
-                ConeBlock::Zero(_) => ys.fill(0.0),
-                ConeBlock::Nonnegative(c) => {
-                    for (yi, (&wi, &xi)) in ys.iter_mut().zip(c.w.iter().zip(xs)) {
-                        *yi = wi * (wi * xi);
+        self.fold_blocks(
+            [y],
+            (),
+            |(), ()| (),
+            |(), cone, rng, [ys]| {
+                let xs = &x[rng.clone()];
+                match cone {
+                    ConeBlock::Zero(_) => ys.fill(0.0),
+                    ConeBlock::Nonnegative(c) => {
+                        for (yi, (&wi, &xi)) in ys.iter_mut().zip(c.w.iter().zip(xs)) {
+                            *yi = wi * (wi * xi);
+                        }
                     }
+                    ConeBlock::SecondOrder(c) => c.mul_hs(ys, xs),
+                    ConeBlock::RealPsd(c) => c.mul_hs(ys, xs),
+                    ConeBlock::HermitianPsd(c) => c.mul_hs(ys, xs),
                 }
-                ConeBlock::SecondOrder(c) => c.mul_hs(ys, xs),
-                ConeBlock::RealPsd(c) => c.mul_hs(ys, xs),
-                ConeBlock::HermitianPsd(c) => c.mul_hs(ys, xs),
-            }
-        }
+            },
+        )
     }
 
     /// Exact nonnegative quadratic form `z^T H_s z = ||W z||_2^2`.
@@ -366,11 +445,11 @@ impl CompositeCone {
         step_s: &mut [f64],
         sigma_mu: f64,
     ) {
-        for (cone, rng) in self.cones.iter_mut().zip(&self.ranges) {
-            let sh = &mut shift[rng.clone()];
-            let dz = &mut step_z[rng.clone()];
-            let ds = &mut step_s[rng.clone()];
-            match cone {
+        self.fold_blocks(
+            [shift, step_z, step_s],
+            (),
+            |(), ()| (),
+            |(), cone, _, [sh, dz, ds]| match cone {
                 ConeBlock::Zero(_) => sh.fill(0.0),
                 ConeBlock::Nonnegative(c) => {
                     for (((shi, dzi), dsi), &wi) in sh
@@ -387,8 +466,8 @@ impl CompositeCone {
                 ConeBlock::SecondOrder(c) => c.combined_ds_shift(sh, dz, ds, sigma_mu),
                 ConeBlock::RealPsd(c) => c.combined_ds_shift(sh, dz, ds, sigma_mu),
                 ConeBlock::HermitianPsd(c) => c.combined_ds_shift(sh, dz, ds, sigma_mu),
-            }
-        }
+            },
+        )
     }
 
     pub(crate) fn ds_from_dz_offset(
@@ -398,23 +477,26 @@ impl CompositeCone {
         work: &mut [f64],
         z: &[f64],
     ) {
-        for (cone, rng) in self.cones.iter_mut().zip(&self.ranges) {
-            let o = &mut out[rng.clone()];
-            let d = &ds[rng.clone()];
-            let w = &mut work[rng.clone()];
-            let zs = &z[rng.clone()];
-            match cone {
-                ConeBlock::Zero(_) => o.fill(0.0),
-                ConeBlock::Nonnegative(_) => {
-                    for (oi, (&di, &zi)) in o.iter_mut().zip(d.iter().zip(zs)) {
-                        *oi = di / zi;
+        self.fold_blocks(
+            [out, work],
+            (),
+            |(), ()| (),
+            |(), cone, rng, [o, w]| {
+                let d = &ds[rng.clone()];
+                let zs = &z[rng.clone()];
+                match cone {
+                    ConeBlock::Zero(_) => o.fill(0.0),
+                    ConeBlock::Nonnegative(_) => {
+                        for (oi, (&di, &zi)) in o.iter_mut().zip(d.iter().zip(zs)) {
+                            *oi = di / zi;
+                        }
                     }
+                    ConeBlock::SecondOrder(c) => c.ds_from_dz_offset(o, d, w),
+                    ConeBlock::RealPsd(c) => c.ds_from_dz_offset(o, d, w),
+                    ConeBlock::HermitianPsd(c) => c.ds_from_dz_offset(o, d, w),
                 }
-                ConeBlock::SecondOrder(c) => c.ds_from_dz_offset(o, d, w),
-                ConeBlock::RealPsd(c) => c.ds_from_dz_offset(o, d, w),
-                ConeBlock::HermitianPsd(c) => c.ds_from_dz_offset(o, d, w),
-            }
-        }
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -429,38 +511,38 @@ impl CompositeCone {
         lo: f64,
         hi: f64,
     ) -> bool {
-        for (cone, rng) in self.cones.iter_mut().zip(&self.ranges) {
-            let o = &mut out[rng.clone()];
-            let dzs = &dz[rng.clone()];
-            let dss = &ds[rng.clone()];
-            let zs = &z[rng.clone()];
-            let ss = &s[rng.clone()];
-            let ok = match cone {
-                ConeBlock::Zero(_) => {
-                    o.fill(0.0);
-                    true
-                }
-                ConeBlock::Nonnegative(_) => {
-                    let mut finite = true;
-                    for i in 0..o.len() {
-                        let v = (ss[i] + alpha * dss[i]) * (zs[i] + alpha * dzs[i]);
-                        if !v.is_finite() {
-                            finite = false;
-                            break;
-                        }
-                        o[i] = v - v.clamp(lo, hi);
+        self.fold_blocks(
+            [out],
+            true,
+            |a, b| a && b,
+            |ok, cone, rng, [o]| {
+                let dzs = &dz[rng.clone()];
+                let dss = &ds[rng.clone()];
+                let zs = &z[rng.clone()];
+                let ss = &s[rng.clone()];
+                ok && match cone {
+                    ConeBlock::Zero(_) => {
+                        o.fill(0.0);
+                        true
                     }
-                    finite
+                    ConeBlock::Nonnegative(_) => {
+                        let mut finite = true;
+                        for i in 0..o.len() {
+                            let v = (ss[i] + alpha * dss[i]) * (zs[i] + alpha * dzs[i]);
+                            if !v.is_finite() {
+                                finite = false;
+                                break;
+                            }
+                            o[i] = v - v.clamp(lo, hi);
+                        }
+                        finite
+                    }
+                    ConeBlock::SecondOrder(c) => c.gondzio_rhs_shift(o, dzs, dss, alpha, lo, hi),
+                    ConeBlock::RealPsd(c) => c.gondzio_rhs_shift(o, dzs, dss, alpha, lo, hi),
+                    ConeBlock::HermitianPsd(c) => c.gondzio_rhs_shift(o, dzs, dss, alpha, lo, hi),
                 }
-                ConeBlock::SecondOrder(c) => c.gondzio_rhs_shift(o, dzs, dss, alpha, lo, hi),
-                ConeBlock::RealPsd(c) => c.gondzio_rhs_shift(o, dzs, dss, alpha, lo, hi),
-                ConeBlock::HermitianPsd(c) => c.gondzio_rhs_shift(o, dzs, dss, alpha, lo, hi),
-            };
-            if !ok {
-                return false;
-            }
-        }
-        true
+            },
+        )
     }
 
     pub(crate) fn step_length(
@@ -471,35 +553,36 @@ impl CompositeCone {
         s: &[f64],
         cap: f64,
     ) -> (f64, f64) {
-        let mut az = cap;
-        let mut a_s = cap;
-        for (cone, rng) in self.cones.iter_mut().zip(&self.ranges) {
-            let dzs = &dz[rng.clone()];
-            let dss = &ds[rng.clone()];
-            let zs = &z[rng.clone()];
-            let ss = &s[rng.clone()];
-            let (lz, ls) = match cone {
-                ConeBlock::Zero(_) => (az, a_s),
-                ConeBlock::Nonnegative(_) => {
-                    let mut tz = az;
-                    let mut ts = a_s;
-                    for i in 0..zs.len() {
-                        if dzs[i] < 0.0 {
-                            tz = tz.min(-zs[i] / dzs[i]);
+        self.fold_blocks(
+            [],
+            (cap, cap),
+            |(az, a_s), (bz, b_s)| (az.min(bz), a_s.min(b_s)),
+            |(az, a_s), cone, rng, []| {
+                let dzs = &dz[rng.clone()];
+                let dss = &ds[rng.clone()];
+                let zs = &z[rng.clone()];
+                let ss = &s[rng.clone()];
+                let (lz, ls) = match cone {
+                    ConeBlock::Zero(_) => (az, a_s),
+                    ConeBlock::Nonnegative(_) => {
+                        let mut tz = az;
+                        let mut ts = a_s;
+                        for i in 0..zs.len() {
+                            if dzs[i] < 0.0 {
+                                tz = tz.min(-zs[i] / dzs[i]);
+                            }
+                            if dss[i] < 0.0 {
+                                ts = ts.min(-ss[i] / dss[i]);
+                            }
                         }
-                        if dss[i] < 0.0 {
-                            ts = ts.min(-ss[i] / dss[i]);
-                        }
+                        (tz, ts)
                     }
-                    (tz, ts)
-                }
-                ConeBlock::SecondOrder(c) => c.step_length(dzs, dss, zs, ss, az.min(a_s)),
-                ConeBlock::RealPsd(c) => c.step_length(dzs, dss, az.min(a_s)),
-                ConeBlock::HermitianPsd(c) => c.step_length(dzs, dss, az.min(a_s)),
-            };
-            az = az.min(lz);
-            a_s = a_s.min(ls);
-        }
-        (az, a_s)
+                    ConeBlock::SecondOrder(c) => c.step_length(dzs, dss, zs, ss, az.min(a_s)),
+                    ConeBlock::RealPsd(c) => c.step_length(dzs, dss, az.min(a_s)),
+                    ConeBlock::HermitianPsd(c) => c.step_length(dzs, dss, az.min(a_s)),
+                };
+                (az.min(lz), a_s.min(ls))
+            },
+        )
     }
 }

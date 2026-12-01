@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- Fix premature `validation_failed` termination on `KktBackend::RealSchur` (reproduced on order-3 I3322) by enabling original-data candidate checking (`check_points = true`) on `RealSchur` just like `HermitianSchur` and retaining the lowest-error rejected candidate if an iteration or progress limit is reached.
+- Enable `colmat` `threadteam` (`Par::Team`) multi-threading across dense Cholesky factorization (`n >= 512`), large sparse numeric Cholesky (`nnz_l >= 100_000`), equality rank QR, large single-block PSD cone operations (`side >= 128`), and `IpmSolver::new_with_threads`.
+- Parallelize multi-block PSD cone updates/step lengths, real and Hermitian Schur assembly (including GEMM general contractions and sparse CSC column panels), and switch portable `SpdFactor` to in-place `colmat` `cholesky_in_place` (removing two full-matrix copies per IPM iteration).
+
 ## 0.1.1
 
 - Add dense Bunch-Kaufman `LBL^T` fallback (`colmat::MatRef::lblt`) when sparse QDLDL triggers dynamic regularization on small ill-conditioned KKT matrices (`dim <= 512`), fixing cross-architecture convergence on degenerate real-PSD regressions.
