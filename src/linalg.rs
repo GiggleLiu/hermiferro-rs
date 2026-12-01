@@ -249,6 +249,71 @@ impl SpdFactor {
             Self::from_checked_symmetric(&a)
         }
     }
+    /// Like `from_checked_lower_owned`, but the portable backend factors the
+    /// allocation in place on a colmat thread team of `threads` participants.
+    /// One thread keeps the serial path. Native LAPACK ignores `threads` and
+    /// keeps its own threading.
+    ///
+    /// The team is built with participant pinning off, so concurrent solves
+    /// (several processes, or several FFI calls in one process) are scheduled
+    /// by the OS instead of all being placed on the same CPUs. If the team
+    /// cannot be set up, the factor runs on the serial path instead.
+    pub(crate) fn from_checked_lower_owned_par(a: Matrix, threads: usize) -> Result<Self> {
+        #[cfg(feature = "native-lapack")]
+        {
+            let _ = threads;
+            Self::from_checked_lower_owned(a)
+        }
+        #[cfg(not(feature = "native-lapack"))]
+        {
+            use colmat::linalg::cholesky::llt::factor::{
+                cholesky_in_place, cholesky_in_place_scratch,
+            };
+            if threads <= 1 {
+                return Self::from_checked_lower_owned(a);
+            }
+            let mut a = a;
+            let n = a.nrows();
+            if n == 0 || n != a.ncols() {
+                return Err(Error::new("expected nonempty square matrix"));
+            }
+            let Ok(pool) = threadteam::Pool::builder()
+                .threads(threads)
+                .pin_participants(false)
+                .acquire_timeout(std::time::Duration::from_secs(30))
+                .build()
+            else {
+                return Self::from_checked_lower_owned(a);
+            };
+            let Ok(team) = pool.into_team(threads) else {
+                return Self::from_checked_lower_owned(a);
+            };
+            let mut exec = team.exec(threads);
+            let factored = exec.team(|members| {
+                let par = colmat::Par::Team(members);
+                let req = cholesky_in_place_scratch::<f64>(n, par.shape(), Default::default());
+                let mut mem = colmat::dyn_stack::MemBuffer::new(req);
+                cholesky_in_place(
+                    a.as_mut(),
+                    Default::default(),
+                    par,
+                    colmat::dyn_stack::MemStack::new(&mut mem),
+                    Default::default(),
+                )
+            });
+            let Ok(factored) = factored else {
+                // The team refused before running anything: `a` is untouched.
+                return Self::from_checked_lower_owned(a);
+            };
+            factored.map_err(|_| Error::new("matrix is not positive definite"))?;
+            // The triangular solves read only the lower triangle; zero the
+            // upper one to match the serial path's factor.
+            for j in 1..n {
+                a.col_as_slice_mut(j)[..j].fill(0.0);
+            }
+            Self::from_lower(a)
+        }
+    }
     /// Recover the allocation only when the old factor is no longer needed.
     pub(crate) fn into_matrix(self) -> Matrix {
         self.l
@@ -505,5 +570,57 @@ mod owned_factor_tests {
         assert!(SpdFactor::from_checked_symmetric_owned(indefinite).is_err());
         // A failed consumed factor does not affect a later independent input.
         assert!(SpdFactor::from_checked_symmetric_owned(nontrivial_spd(3)).is_ok());
+    }
+
+    #[test]
+    fn team_lower_factor_matches_serial_factor_and_ignores_upper() {
+        let n = 384;
+        let original = nontrivial_spd(n);
+        let mut lower = original.clone();
+        for j in 0..n {
+            for i in 0..j {
+                lower[(i, j)] = f64::NAN;
+            }
+        }
+        let serial = SpdFactor::from_checked_lower_owned(lower.clone()).unwrap();
+        // One participant takes the serial path unchanged.
+        let single = SpdFactor::from_checked_lower_owned_par(lower.clone(), 1).unwrap();
+        for j in 0..n {
+            for i in 0..n {
+                assert_eq!(single.l[(i, j)].to_bits(), serial.l[(i, j)].to_bits());
+            }
+        }
+        let rhs: Vec<_> = (0..n).map(|i| ((7 * i) % 13) as f64 / 5. - 1.).collect();
+        let expected = serial.solve(&rhs).unwrap();
+        for threads in [2, 4] {
+            let team = SpdFactor::from_checked_lower_owned_par(lower.clone(), threads).unwrap();
+            for j in 0..n {
+                for i in 0..n {
+                    let (a, b) = (team.l[(i, j)], serial.l[(i, j)]);
+                    if i < j {
+                        // Native LAPACK ignores `threads` and, like the serial
+                        // native path, leaves the unread upper triangle as input.
+                        #[cfg(not(feature = "native-lapack"))]
+                        assert_eq!(a.to_bits(), 0f64.to_bits(), "upper ({i},{j}) not zeroed");
+                    } else {
+                        assert!(
+                            (a - b).abs() <= 1e-12 * (1. + b.abs()),
+                            "L({i},{j}) {a} vs {b}"
+                        );
+                    }
+                }
+            }
+            let x = team.solve(&rhs).unwrap();
+            for i in 0..n {
+                assert!((x[i] - expected[i]).abs() <= 1e-10 * (1. + expected[i].abs()));
+                let value: f64 = (0..n).map(|j| original[(i, j)] * x[j]).sum();
+                assert!((value - rhs[i]).abs() < 1e-9 * (1. + rhs[i].abs()));
+            }
+        }
+        let mut indefinite = original.clone();
+        indefinite[(n / 2, n / 2)] = -1.;
+        assert!(SpdFactor::from_checked_lower_owned_par(indefinite, 4).is_err());
+        assert!(SpdFactor::from_checked_lower_owned_par(Matrix::zeros(0, 0), 4).is_err());
+        assert!(SpdFactor::from_checked_lower_owned_par(Matrix::zeros(2, 3), 4).is_err());
     }
 }
