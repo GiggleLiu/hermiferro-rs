@@ -131,6 +131,8 @@ pub(crate) struct BlockKktBackend {
     identity_diag: Vec<f64>,
     identity_active: bool,
     threads: usize,
+    max_schur_bytes: usize,
+    square_root: Option<crate::linalg::SchurQr>,
 }
 
 impl BlockKktBackend {
@@ -200,6 +202,8 @@ impl BlockKktBackend {
             identity_diag,
             identity_active: false,
             threads: threads.max(1),
+            max_schur_bytes,
+            square_root: None,
         })
     }
 }
@@ -221,6 +225,35 @@ impl SchurBackend for BlockKktBackend {
         self.layout.ft_mul(y, out);
     }
 
+    fn solve_square_root(
+        &mut self,
+        t: &[f64],
+        u: &[f64],
+        work: &mut crate::structured_kkt::Work,
+    ) -> Result<bool> {
+        let Some(qr) = &mut self.square_root else {
+            return Ok(false);
+        };
+        if work.q.iter().all(|&v| v == 0.0) {
+            work.ft.fill(0.0);
+        } else {
+            self.scaling.apply_root(&work.q, &mut work.ft, false)?;
+        }
+        self.layout.f_mul(u, &mut work.eq);
+        for ((y, &t), &fu) in work
+            .rhs_y
+            .col_as_slice_mut(0)
+            .iter_mut()
+            .zip(t)
+            .zip(&work.eq)
+        {
+            *y = -t - fu;
+        }
+        qr.solve(&mut work.ft, &mut work.rhs_y);
+        self.scaling.apply_root(&work.ft, &mut work.h, true)?;
+        Ok(true)
+    }
+
     fn use_affine_slack_recovery(&self) -> bool {
         // Exact Gram selector rows recover slack without amplifying roundoff
         // through the ill-conditioned cone scaling near an SDP boundary.
@@ -232,6 +265,7 @@ impl SchurBackend for BlockKktBackend {
         // old factor's allocation is safe to overwrite because refinement uses
         // the sparse original KKT operator, not the assembled Schur matrix.
         self.identity_active = false;
+        self.square_root = None;
         match &mut self.schur_storage {
             SchurStorage::Dense { buffer, factor } => {
                 if let Some(old_factor) = factor.take() {
@@ -253,7 +287,12 @@ impl SchurBackend for BlockKktBackend {
                     if all_identity {
                         all_identity = is_identity_matrix(psd.degree(), g);
                     }
-                    self.scaling.set_block_column_major(block, g)?;
+                    self.scaling.set_nt_scaling(
+                        block,
+                        g,
+                        psd.scaling_factor(),
+                        psd.scaling_is_ill_conditioned(),
+                    )?;
                     block += 1;
                 }
                 ConeBlock::Nonnegative(nn) => {
@@ -286,22 +325,33 @@ impl SchurBackend for BlockKktBackend {
         }
         match &mut self.schur_storage {
             SchurStorage::Dense { buffer, factor } => {
-                // A failed owned factorization may consume its damaged allocation.
-                // A later valid refresh allocates safely under the unchanged size guard.
-                let schur = buffer.get_or_insert_with(|| Matrix::zeros(eq, eq));
-                // Both native DPOTRF and portable faer LLT read only this triangle.
-                // Refinement evaluates the original implicit KKT operator instead.
-                self.assembler.assemble_blocks_lower_parallel_into(
-                    &self.scaling,
-                    schur,
-                    self.threads,
-                )?;
                 if eq > 0 {
-                    let schur = buffer.take().expect("assembled Schur buffer");
-                    *factor = Some(SpdFactor::from_checked_lower_owned_with_threads(
-                        schur,
-                        self.threads,
-                    )?);
+                    let mut attempts = 0;
+                    let mut largest_diagonal_sqrt = 0.0_f64;
+                    let fact = SpdFactor::factor_schur(buffer, eq, self.threads, |schur| {
+                        attempts += 1;
+                        self.assembler.assemble_blocks_lower_parallel_into(
+                            &self.scaling,
+                            schur,
+                            self.threads,
+                        )?;
+                        largest_diagonal_sqrt =
+                            (0..eq).map(|j| schur[(j, j)]).fold(0.0, f64::max).sqrt();
+                        Ok(())
+                    })?;
+                    let min_l = (0..eq)
+                        .map(|j| fact.lower()[(j, j)])
+                        .fold(f64::INFINITY, f64::min);
+                    if self.scaling.uses_nt_factor()
+                        && (attempts > 1
+                            || min_l < (8.0 * f64::EPSILON).sqrt() * largest_diagonal_sqrt)
+                        && let Some(basis) =
+                            scaled_constraint_basis(&self.layout, cones, self.max_schur_bytes)
+                        && let Ok(qr) = crate::linalg::SchurQr::new(basis, self.threads)
+                    {
+                        self.square_root = Some(qr);
+                    }
+                    *factor = Some(fact);
                 }
             }
             SchurStorage::Sparse(sparse) => {
@@ -351,6 +401,79 @@ impl SchurBackend for BlockKktBackend {
             nnz_l,
         }
     }
+}
+
+// W maps X to R' X R in isometric svec coordinates. The Schur matrix is
+// (W F')' (W F'). Preserve small singular values by factoring W F' directly
+// when cancellation in the normal equations leaves a small Cholesky pivot.
+fn scaled_constraint_basis(layout: &Layout, cones: &CompositeCone, limit: usize) -> Option<Matrix> {
+    let (n, eq) = (layout.n, layout.eq);
+    // QR needs a tall matrix, a small Householder block and its kernel scratch.
+    // Use the same padded storage sizes as colmat before allocating any of them.
+    if !SpdFactor::schur_qr_fits(n, eq, limit) {
+        return None;
+    }
+    let mut basis = Matrix::zeros(n, eq);
+    let mut terms = layout
+        .f
+        .col
+        .iter()
+        .zip(&layout.f.row)
+        .zip(&layout.f.value)
+        .peekable();
+    let mut offset = 0;
+    for cone in cones.iter() {
+        match cone {
+            ConeBlock::Zero(_) => (),
+            ConeBlock::Nonnegative(nn) => {
+                let mut h = vec![0.0; nn.numel()];
+                nn.get_hs(&mut h);
+                while let Some(((&col, &row), &v)) =
+                    terms.next_if(|&((&col, _), _)| col < offset + h.len())
+                {
+                    basis[(col, row)] = v * h[col - offset].sqrt();
+                }
+                offset += h.len();
+            }
+            ConeBlock::RealPsd(psd) => {
+                let side = psd.degree();
+                let r = psd.scaling_factor();
+                let mut col = offset;
+                for b in 0..side {
+                    for a in 0..=b {
+                        if let Some(((_, &row), &value)) = terms.next_if(|&((&k, _), _)| k == col) {
+                            let value = if a == b {
+                                value
+                            } else {
+                                value * std::f64::consts::FRAC_1_SQRT_2
+                            };
+                            let dst = basis.col_as_slice_mut(row);
+                            let mut k = offset;
+                            for j in 0..side {
+                                for i in 0..=j {
+                                    let mut v = r[a + i * side] * r[b + j * side];
+                                    if a != b {
+                                        v += r[b + i * side] * r[a + j * side];
+                                    }
+                                    let scale = if i == j {
+                                        1.0
+                                    } else {
+                                        std::f64::consts::SQRT_2
+                                    };
+                                    dst[k] += value * (scale * v);
+                                    k += 1;
+                                }
+                            }
+                        }
+                        col += 1;
+                    }
+                }
+                offset = col;
+            }
+            _ => return None,
+        }
+    }
+    Some(basis)
 }
 
 fn is_identity_matrix(n: usize, g: &[f64]) -> bool {
@@ -477,6 +600,8 @@ mod tests {
             identity_diag: vec![1.; eq],
             identity_active: false,
             threads: 1,
+            max_schur_bytes: MAX_SCHUR_BYTES,
+            square_root: None,
         };
         let mut solver = BlockKkt::new(backend).unwrap();
         let size = 2 * n + eq;
@@ -671,6 +796,24 @@ mod tests {
     }
 
     #[test]
+    fn square_root_schur_direction_satisfies_the_mixed_gram_kkt_system() {
+        let (mut solver, mut cones, settings, data) = real_scaling_fixture();
+        assert!(solver.update(&cones, &settings));
+        let backend = &mut solver.backend;
+        let basis = scaled_constraint_basis(&backend.layout, &cones, MAX_SCHUR_BYTES).unwrap();
+        assert!(scaled_constraint_basis(&backend.layout, &cones, 1).is_none());
+        backend.square_root = Some(crate::linalg::SchurQr::new(basis, 1).unwrap());
+        let rhs: Vec<f64> = (0..data.n + data.m)
+            .map(|i| ((i * 11 % 17) as f64 - 4.0) / 3.0)
+            .collect();
+        solver.set_rhs(&rhs[..data.n], &rhs[data.n..]);
+        let mut x = vec![0.0; data.n];
+        let mut z = vec![0.0; data.m];
+        assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+        assert_real_kkt_residual(&data, &mut cones, &rhs, &x, &z);
+    }
+
+    #[test]
     fn real_nt_scaling_matches_cone_operator_and_trait_solves() {
         let (mut solver, mut cones, settings, data) = real_scaling_fixture();
         let rhs: Vec<f64> = (0..data.n + data.m)
@@ -838,6 +981,8 @@ mod tests {
                 identity_diag: vec![1.; solver.backend.layout.eq],
                 identity_active: false,
                 threads: 1,
+                max_schur_bytes: MAX_SCHUR_BYTES,
+                square_root: None,
             };
             for seed in 0..3 {
                 let rhs: Vec<_> = (0..data.n + data.m)
