@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 mod affine_rows;
+mod blas_lapack;
 pub mod block_diagonal;
 mod block_kkt;
 pub mod engine;
@@ -8,8 +9,6 @@ pub mod ffi;
 pub mod general;
 mod hermitian_kkt;
 pub mod ipm;
-#[cfg(feature = "native-lapack")]
-mod native_lapack;
 mod parallel;
 mod schur_factor;
 mod structured_kkt;

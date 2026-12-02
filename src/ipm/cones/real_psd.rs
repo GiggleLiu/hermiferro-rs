@@ -1,7 +1,7 @@
 //! Real symmetric positive semidefinite cone in upper-column `svec` coordinates,
 //! backed directly by `colmat 0.34.0`.
-use colmat::linalg::matmul::matmul;
-use colmat::{Accum, MatMut, MatRef, Side};
+use crate::linalg::dense_product;
+use colmat::{MatMut, MatRef, Side};
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 #[inline]
@@ -79,7 +79,9 @@ impl CachedRealStep {
 }
 
 struct RealPsdData {
-    cap_llt: super::StepCholesky,
+    eigen: RealEigenWorkspace,
+    cap_llt: super::StepCholesky<f64>,
+    svd: crate::blas_lapack::SvdWorkspace<f64>,
     lambda: Vec<f64>,
     lambda_inv_sqrt: Vec<f64>,
     r: Vec<f64>,
@@ -123,7 +125,9 @@ impl RealPsdCone {
             n,
             numel,
             data: Box::new(RealPsdData {
-                cap_llt: super::StepCholesky::new::<f64>(n),
+                eigen: Default::default(),
+                svd: Default::default(),
+                cap_llt: super::StepCholesky::<f64>::new(n),
                 lambda: vec![0.0; n],
                 lambda_inv_sqrt: vec![0.0; n],
                 r,
@@ -265,97 +269,30 @@ impl RealPsdCone {
 
         svec_to_mat(n, &mut d.w1, s);
         svec_to_mat(n, &mut d.w2, z);
-        crate::parallel::with_psd_par(self.threads, n, |mut par| {
-            let Ok(c1) =
-                MatRef::from_column_major_slice(&d.w1, n, n).llt(Side::Lower, par.reborrow())
-            else {
-                return false;
-            };
-            let Ok(c2) =
-                MatRef::from_column_major_slice(&d.w2, n, n).llt(Side::Lower, par.reborrow())
-            else {
-                return false;
-            };
-            // Copy lower Cholesky factors with zeroed upper triangles into w1 (L1) and w2 (L2).
-            let (l1_ref, l2_ref) = (c1.L(), c2.L());
-            d.w1.fill(0.0);
-            d.w2.fill(0.0);
-            for j in 0..n {
-                for i in j..n {
-                    d.w1[i + j * n] = l1_ref[(i, j)];
-                    d.w2[i + j * n] = l2_ref[(i, j)];
-                }
-            }
-            // w3 = L2^T * L1
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-                Accum::Replace,
-                MatRef::from_column_major_slice(&d.w2, n, n).transpose(),
-                MatRef::from_column_major_slice(&d.w1, n, n),
-                1.0,
-                par.reborrow(),
-            );
-            let Ok(svd) = MatRef::from_column_major_slice(&d.w3, n, n).thin_svd(par.reborrow())
-            else {
-                return false;
-            };
-            let s_col = svd.S().column_vector();
-            for i in 0..n {
-                let v = s_col[i];
-                if !v.is_finite() || v <= 0.0 {
-                    return false;
-                }
-                d.lambda[i] = v;
-                d.lambda_inv_sqrt[i] = v.sqrt().recip();
-            }
-            // R = L1 * V * diag(lambda^-1/2)
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut d.r, n, n),
-                Accum::Replace,
-                MatRef::from_column_major_slice(&d.w1, n, n),
-                svd.V(),
-                1.0,
-                par.reborrow(),
-            );
-            for (col, &scale) in d.r.chunks_exact_mut(n).zip(&d.lambda_inv_sqrt) {
-                for v in col {
-                    *v *= scale;
-                }
-            }
-            // Rinv = diag(lambda^-1/2) * U^T * L2^T
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut d.r_inv, n, n),
-                Accum::Replace,
-                svd.U().transpose(),
-                MatRef::from_column_major_slice(&d.w2, n, n).transpose(),
-                1.0,
-                par.reborrow(),
-            );
-            for col in d.r_inv.chunks_exact_mut(n) {
-                for (v, &scale) in col.iter_mut().zip(&d.lambda_inv_sqrt) {
-                    *v *= scale;
-                }
-            }
-            let r = MatRef::from_column_major_slice(&d.r, n, n);
-            crate::linalg::hermitian_product(
-                MatMut::from_column_major_slice_mut(&mut d.g, n, n),
-                r,
-                r.transpose(),
+        if crate::parallel::with_psd_par(self.threads, n, |par| {
+            super::nt_scaling(
+                n,
+                &mut d.w1,
+                &mut d.w2,
+                &mut d.w3,
+                &mut d.lambda,
+                &mut d.lambda_inv_sqrt,
+                &mut d.cap_llt,
+                &mut d.svd,
                 par,
-            );
-            if d.r
-                .iter()
-                .chain(&d.r_inv)
-                .chain(&d.g)
-                .any(|v| !v.is_finite())
-            {
-                return false;
-            }
-            if !d.implicit {
-                pack_skron_triu(n, &d.g, &mut d.hs_packed);
-            }
-            true
+            )
         })
+        .is_none()
+        {
+            return false;
+        }
+        std::mem::swap(&mut d.r, &mut d.w3);
+        std::mem::swap(&mut d.r_inv, &mut d.w1);
+        std::mem::swap(&mut d.g, &mut d.w2);
+        if !d.implicit {
+            pack_skron_triu(n, &d.g, &mut d.hs_packed);
+        }
+        true
     }
 
     pub(crate) fn get_hs(&self, packed: &mut [f64]) {
@@ -583,12 +520,10 @@ impl RealPsdCone {
         }
         // d.w3 = S_hat * Z_hat
         crate::parallel::with_psd_par(self.threads, n, |mut par| {
-            matmul(
+            dense_product(
                 MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-                Accum::Replace,
                 MatRef::from_column_major_slice(&d.w2, n, n),
                 MatRef::from_column_major_slice(&d.w1, n, n),
-                1.0,
                 par.reborrow(),
             );
             // d.w1 = 0.5 * (S_hat Z_hat + Z_hat S_hat)
@@ -602,40 +537,9 @@ impl RealPsdCone {
                     d.w1[j + i * n] = sym;
                 }
             }
-            let Ok(eig) = MatRef::from_column_major_slice(&d.w1, n, n)
-                .self_adjoint_eigen(Side::Lower, par.reborrow())
-            else {
+            if !super::spectral_shift(n, &d.w1, (lo, hi), &mut d.eigen, &mut d.w2, &mut d.w3, par) {
                 return false;
-            };
-            let vals = eig.S().column_vector();
-            let u = eig.U();
-            let mut any_nonzero = false;
-            for j in 0..n {
-                let ev = vals[j];
-                if !ev.is_finite() {
-                    return false;
-                }
-                let neg_delta = ev - ev.clamp(lo, hi);
-                if neg_delta != 0.0 {
-                    any_nonzero = true;
-                }
-                let col = &mut d.w2[j * n..(j + 1) * n];
-                for (i, dst) in col.iter_mut().enumerate() {
-                    *dst = neg_delta * u[(i, j)];
-                }
             }
-            if !any_nonzero {
-                out.fill(0.0);
-                return true;
-            }
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-                Accum::Replace,
-                MatRef::from_column_major_slice(&d.w2, n, n),
-                u.transpose(),
-                1.0,
-                par.reborrow(),
-            );
             mat_to_svec(n, out, &d.w3);
             out.iter().all(|v| v.is_finite())
         })
@@ -677,6 +581,7 @@ impl RealPsdCone {
             &d.lambda_inv_sqrt,
             cap,
             check_cap,
+            &mut d.eigen,
             &mut d.cap_llt,
             &mut d.w1,
             &mut d.w2,
@@ -700,6 +605,7 @@ impl RealPsdCone {
             &d.lambda_inv_sqrt,
             cap,
             check_cap,
+            &mut d.eigen,
             &mut d.cap_llt,
             &mut d.w1,
             &mut d.w2,
@@ -721,12 +627,10 @@ impl RealPsdCone {
         svec_to_mat(n, &mut d.w2, z);
         // (Y Z + Z Y) / 2; mat_to_svec averages (i,j) and (j,i) so Y*Z suffices because (Y*Z)^T = Z*Y.
         crate::parallel::with_psd_par(self.threads, n, |mut par| {
-            matmul(
+            dense_product(
                 MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-                Accum::Replace,
                 MatRef::from_column_major_slice(&d.w1, n, n),
                 MatRef::from_column_major_slice(&d.w2, n, n),
-                1.0,
                 par.reborrow(),
             );
             mat_to_svec(n, out, &d.w3);
@@ -775,12 +679,10 @@ fn congruence(
     crate::parallel::with_psd_par(threads, n, |mut par| {
         if transpose {
             // R * X * R^T
-            matmul(
+            dense_product(
                 MatMut::from_column_major_slice_mut(w2, n, n),
-                Accum::Replace,
                 x_ref,
                 r_ref.transpose(),
-                1.0,
                 par.reborrow(),
             );
             crate::linalg::hermitian_product(
@@ -791,12 +693,10 @@ fn congruence(
             );
         } else {
             // R^T * X * R
-            matmul(
+            dense_product(
                 MatMut::from_column_major_slice_mut(w2, n, n),
-                Accum::Replace,
                 r_ref.transpose(),
                 x_ref,
-                1.0,
                 par.reborrow(),
             );
             crate::linalg::hermitian_product(
@@ -818,7 +718,8 @@ fn psd_step_component(
     lambda_inv_sqrt: &[f64],
     cap: f64,
     check_cap: bool,
-    cap_llt: &mut super::StepCholesky,
+    eigen: &mut RealEigenWorkspace,
+    cap_llt: &mut super::StepCholesky<f64>,
     delta: &mut [f64],
     scratch: &mut [f64],
 ) -> f64 {
@@ -831,22 +732,59 @@ fn psd_step_component(
     if check_cap && step_cap_feasible(n, delta, cap, scratch, cap_llt) {
         return cap;
     }
-    let Ok(eigs) = crate::parallel::with_psd_par(threads, n, |par| {
-        MatRef::from_column_major_slice(delta, n, n).self_adjoint_eigenvalues(Side::Lower, par)
-    }) else {
-        return 0.0;
+    let Some(min_eig) = minimum_eigenvalue(eigen, threads, n, delta) else {
+        return 0.;
     };
-    let mut min_eig = f64::INFINITY;
-    for &ev in &eigs {
-        if !ev.is_finite() {
-            return 0.0;
-        }
-        min_eig = min_eig.min(ev);
-    }
     if min_eig < 0.0 {
         cap.min(-min_eig.recip())
     } else {
         cap
+    }
+}
+
+type RealEigenWorkspace = crate::blas_lapack::EigenWorkspace<f64>;
+
+fn minimum_eigenvalue(
+    eigen: &mut RealEigenWorkspace,
+    threads: usize,
+    n: usize,
+    matrix: &[f64],
+) -> Option<f64> {
+    if n >= 8
+        && let Some(values) = eigen.values(n, matrix)
+    {
+        return Some(values[0]);
+    }
+    let values = crate::parallel::with_psd_par(threads, n, |par| {
+        MatRef::from_column_major_slice(matrix, n, n).self_adjoint_eigenvalues(Side::Lower, par)
+    })
+    .ok()?;
+    values
+        .iter()
+        .all(|v| v.is_finite())
+        .then(|| values.iter().copied().fold(f64::INFINITY, f64::min))
+}
+
+#[derive(Default)]
+pub(crate) struct RealEigenChecker {
+    matrix: Vec<f64>,
+    eigen: RealEigenWorkspace,
+}
+impl RealEigenChecker {
+    pub(crate) fn min_eigenvalue(&mut self, v: &[f64], n: usize) -> crate::Result<f64> {
+        if n == 0 || crate::psd_width(n)? != v.len() {
+            return Err(crate::Error::new("real PSD vector dimension mismatch"));
+        }
+        if n == 1 {
+            return Ok(v[0]);
+        }
+        self.matrix.resize(n * n, 0.);
+        crate::linalg::unpack_symmetric(
+            v,
+            MatMut::from_column_major_slice_mut(&mut self.matrix, n, n),
+        );
+        minimum_eigenvalue(&mut self.eigen, 1, n, &self.matrix)
+            .ok_or_else(|| crate::Error::new("real PSD eigenvalue computation failed"))
     }
 }
 
@@ -855,7 +793,7 @@ fn step_cap_feasible(
     delta: &[f64],
     cap: f64,
     scratch: &mut [f64],
-    cap_llt: &mut super::StepCholesky,
+    cap_llt: &mut super::StepCholesky<f64>,
 ) -> bool {
     if !cap.is_finite() || cap <= 0.0 || !cap.is_normal() {
         return false;
@@ -931,4 +869,20 @@ fn pack_skron_triu(n: usize, g: &[f64], out: &mut [f64]) {
             col += 1;
         }
     }
+}
+
+#[cfg(all(test, feature = "native-lapack"))]
+#[test]
+fn real_nt_scaling_matches_colmat_svd() {
+    let n = 32;
+    let s = super::scaling_test::input(n, false, false);
+    let z = super::scaling_test::input(n, false, true);
+    let mut cone = RealPsdCone::new(n, true);
+    assert!(cone.update_scaling(&s, &z));
+    let mut sm = vec![0.; n * n];
+    let mut zm = sm.clone();
+    svec_to_mat(n, &mut sm, &s);
+    svec_to_mat(n, &mut zm, &z);
+    let d = &cone.data;
+    super::scaling_test::check(&sm, &zm, &d.lambda, &d.r, &d.r_inv, &d.g);
 }

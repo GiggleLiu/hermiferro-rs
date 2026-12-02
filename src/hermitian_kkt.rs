@@ -306,15 +306,15 @@ impl PhaseRows {
 
     fn add_to_schur(&self, n: usize, g: &[Complex64], target: &mut SchurTarget<'_>) {
         for source in &self.real {
-            let products = PhaseColumn::new(n, g, source);
             target.with_col(source.row, |column| {
+                let products = PhaseColumn::new(n, g, source);
                 products.add::<false, false>(&self.real, column);
                 products.add::<true, false>(&self.imaginary, column);
             });
         }
         for source in &self.imaginary {
-            let products = PhaseColumn::new(n, g, source);
             target.with_col(source.row, |column| {
+                let products = PhaseColumn::new(n, g, source);
                 products.add::<false, true>(&self.real, column);
                 products.add::<true, true>(&self.imaginary, column);
             });
@@ -323,8 +323,6 @@ impl PhaseRows {
 }
 
 struct PhaseColumn<'a> {
-    n: usize,
-    g: &'a [Complex64],
     source: &'a PhaseEntry,
     g_k: &'a [Complex64],
     g_l: &'a [Complex64],
@@ -335,8 +333,6 @@ impl<'a> PhaseColumn<'a> {
         let k = source.i * n;
         let l = source.j * n;
         Self {
-            n,
-            g,
             source,
             g_k: &g[k..k + n],
             g_l: &g[l..l + n],
@@ -352,16 +348,16 @@ impl<'a> PhaseColumn<'a> {
         for target in &targets[start..] {
             let (i, j) = (target.i, target.j);
             let p_left = self.g_k[i];
-            let p_right = self.g[self.source.j + j * self.n];
+            let p_right = self.g_l[j];
             let q_left = self.g_l[i];
-            let q_right = self.g[self.source.i + j * self.n];
+            let q_right = self.g_k[j];
             let component = if TARGET_IMAG == SOURCE_IMAG {
-                let p = p_left.re * p_right.re - p_left.im * p_right.im;
-                let q = q_left.re * q_right.re - q_left.im * q_right.im;
+                let p = p_left.re * p_right.re + p_left.im * p_right.im;
+                let q = q_left.re * q_right.re + q_left.im * q_right.im;
                 if TARGET_IMAG { p - q } else { p + q }
             } else {
-                let p = p_left.re * p_right.im + p_left.im * p_right.re;
-                let q = q_left.re * q_right.im + q_left.im * q_right.re;
+                let p = p_left.im * p_right.re - p_left.re * p_right.im;
+                let q = q_left.im * q_right.re - q_left.re * q_right.im;
                 if TARGET_IMAG { p + q } else { -(p - q) }
             };
             // Keep the sparse path's hvec rounding and its initial +0 sum.
@@ -817,6 +813,34 @@ struct PsdBlock {
     is_real_g: bool,
 }
 
+/// G is n by m, and T stores each touched row contiguously. Its transpose
+/// view is unconjugated even when the coefficients are complex.
+fn matrix_space_product<T: crate::blas_lapack::DenseScalar>(
+    n: usize,
+    m: usize,
+    g: &[T],
+    t: &[T],
+    w: &mut [T],
+) {
+    let left = MatRef::from_column_major_slice(g, n, m);
+    let right = MatRef::from_row_major_slice(t, m, n);
+    let mut out = MatMut::from_column_major_slice_mut(w, n, n);
+    if n >= 32 && m >= 8 && crate::blas_lapack::try_gemm(out.as_mut(), left, right) {
+        return;
+    }
+    triangular_matmul(
+        out,
+        BlockStructure::TriangularUpper,
+        Accum::Replace,
+        left,
+        BlockStructure::Rectangular,
+        right,
+        BlockStructure::Rectangular,
+        T::one_impl(),
+        Par::Seq,
+    );
+}
+
 impl PsdBlock {
     fn new(n: usize, hermitian: bool, spec: &BlockSpec, terms: &[Coefficient]) -> Result<Self> {
         let area = n
@@ -1011,19 +1035,10 @@ impl PsdBlock {
         }
     }
 
-    fn add_active_hessian(
-        &self,
-        plan: &ActiveHessianPlan,
-        work: &mut SchurWork,
-        target: &mut SchurTarget<'_>,
-    ) {
+    fn fill_active_hessian(&self, plan: &ActiveHessianPlan, h: &mut [f64]) {
         let n = self.side;
         let g = &self.g;
         let d = plan.active.len();
-        work.h_buf.resize(d * d, 0.0);
-        work.y_buf.resize(d, 0.0);
-        let h = &mut work.h_buf[..d * d];
-        let y = &mut work.y_buf[..d];
         for (col_u, &v) in plan.active.iter().enumerate() {
             let base = col_u * d;
             let (k, l) = v.indices();
@@ -1137,6 +1152,16 @@ impl PsdBlock {
                 }
             }
         }
+    }
+
+    fn accumulate_active_hessian(
+        plan: &ActiveHessianPlan,
+        h: &[f64],
+        y: &mut Vec<f64>,
+        target: &mut SchurTarget<'_>,
+    ) {
+        let d = plan.active.len();
+        y.resize(d, 0.0);
         let num_rows = plan.rows.len();
         for q in 0..num_rows {
             target.with_col(plan.rows[q], |column| {
@@ -1190,17 +1215,7 @@ impl PsdBlock {
                     *t += coef * gv;
                 }
             }
-            triangular_matmul(
-                MatMut::from_column_major_slice_mut(&mut work.w_f64[..n * n], n, n),
-                BlockStructure::TriangularUpper,
-                Accum::Replace,
-                MatRef::from_column_major_slice(&work.g_f64[..n * mr], n, mr),
-                BlockStructure::Rectangular,
-                MatRef::from_row_major_slice(t_slice, mr, n),
-                BlockStructure::Rectangular,
-                1.0,
-                Par::Seq,
-            );
+            matrix_space_product(n, mr, &work.g_f64, t_slice, &mut work.w_f64);
             let w = &work.w_f64[..n * n];
             for p in q..num_rows {
                 let ts = &plan.real_targets
@@ -1236,17 +1251,7 @@ impl PsdBlock {
                     *t += coef * gv;
                 }
             }
-            triangular_matmul(
-                MatMut::from_column_major_slice_mut(&mut work.w_f64[..n * n], n, n),
-                BlockStructure::TriangularUpper,
-                Accum::Replace,
-                MatRef::from_column_major_slice(&work.g_f64[..n * mi], n, mi),
-                BlockStructure::Rectangular,
-                MatRef::from_row_major_slice(t_slice, mi, n),
-                BlockStructure::Rectangular,
-                1.0,
-                Par::Seq,
-            );
+            matrix_space_product(n, mi, &work.g_f64, t_slice, &mut work.w_f64);
             let w = &work.w_f64[..n * n];
             for p in q..num_rows {
                 let ts = &plan.imag_targets
@@ -1302,17 +1307,7 @@ impl PsdBlock {
                 }
             }
         }
-        triangular_matmul(
-            MatMut::from_column_major_slice_mut(&mut work.w_c64[..n * n], n, n),
-            BlockStructure::TriangularUpper,
-            Accum::Replace,
-            MatRef::from_column_major_slice(&work.g_c64[..n * mq], n, mq),
-            BlockStructure::Rectangular,
-            MatRef::from_row_major_slice(t_slice, mq, n),
-            BlockStructure::Rectangular,
-            Complex64::new(1.0, 0.0),
-            Par::Seq,
-        );
+        matrix_space_product(n, mq, &work.g_c64, t_slice, &mut work.w_c64);
         let w = &work.w_c64[..n * n];
         for p in q..num_rows {
             let mut acc = 0.0;
@@ -1422,6 +1417,7 @@ impl PsdBlock {
                 }
                 let g_real_ref = g_real.as_deref();
                 scope.spawn(move || {
+                    let _scope = (workers > 1).then(crate::parallel::enter_parallel_scope);
                     let mut local_work = SchurWork::default();
                     if let Some(g_full) = g_real_ref {
                         local_work.w_f64.resize(n * n, 0.0);
@@ -1565,7 +1561,9 @@ impl PsdBlock {
                 return;
             }
             SchurAssembly::ActiveHessian(plan) => {
-                self.add_active_hessian(plan, work, target);
+                work.h_buf.resize(plan.active.len().pow(2), 0.0);
+                self.fill_active_hessian(plan, &mut work.h_buf);
+                Self::accumulate_active_hessian(plan, &work.h_buf, &mut work.y_buf, target);
                 return;
             }
             SchurAssembly::MatrixSpace(plan) => {
@@ -1714,6 +1712,23 @@ enum BlockScaling {
         support: Vec<Coefficient>,
     },
     Soc(SocBlock),
+}
+
+impl BlockScaling {
+    /// Distinct equality rows for heavy column kernels. MatrixSpace owns its own workers.
+    fn column_rows(&self) -> Option<usize> {
+        let Self::Psd(p) = self else {
+            return Some(0);
+        };
+        Some(match &p.assembly {
+            SchurAssembly::Singleton(phase) => phase.real.len() + phase.imaginary.len(),
+            SchurAssembly::ActiveHessian(plan) => plan.rows.len(),
+            SchurAssembly::SparsePlan(plan) => plan.rows.len(),
+            SchurAssembly::Sparse(rows) => rows.len(),
+            SchurAssembly::Scalar(_) => 0,
+            SchurAssembly::MatrixSpace(_) => return None,
+        })
+    }
 }
 
 struct Scaling {
@@ -1881,6 +1896,16 @@ impl Scaling {
         schur: &mut Matrix,
         threads: usize,
     ) -> Result<()> {
+        self.assemble_dense_batched(layout, schur, threads, 16 * 1024 * 1024)
+    }
+
+    fn assemble_dense_batched(
+        &mut self,
+        layout: &Layout,
+        schur: &mut Matrix,
+        threads: usize,
+        batch_bytes: usize,
+    ) -> Result<()> {
         let eq = layout.eq;
         for j in 0..eq {
             schur.col_as_slice_mut(j)[j..].fill(0.0);
@@ -1902,26 +1927,8 @@ impl Scaling {
             return Ok(());
         }
         let workers = threads.max(1);
-        let is_matrix_space = |block: &BlockScaling| {
-            matches!(
-                block,
-                BlockScaling::Psd(PsdBlock {
-                    assembly: SchurAssembly::MatrixSpace(_),
-                    ..
-                })
-            )
-        };
-        let blocks = self.blocks.iter().zip(&layout.blocks);
-        let parallel_other = workers > 1
-            && eq >= 128
-            && self
-                .blocks
-                .iter()
-                .filter(|b| !is_matrix_space(b))
-                .take(4)
-                .count()
-                == 4;
-        for (block, spec) in blocks.clone() {
+        let parallel_other = self.parallel_columns(eq, workers);
+        for (block, spec) in self.blocks.iter().zip(&layout.blocks) {
             if workers > 1
                 && let BlockScaling::Psd(psd) = block
                 && let SchurAssembly::MatrixSpace(plan) = &psd.assembly
@@ -1937,17 +1944,101 @@ impl Scaling {
             }
         }
         if parallel_other {
-            crate::parallel::dense_columns(schur, workers, |first, columns| {
-                let mut work = SchurWork::default();
-                let mut target = SchurTarget::Columns { first, columns };
-                for (block, spec) in blocks.clone().filter(|(b, _)| !is_matrix_space(b)) {
-                    Self::accumulate_block(block, spec, &mut work, &mut target);
-                }
-                Ok(())
-            })?;
+            self.assemble_column_batches(layout, schur, workers, batch_bytes)?;
         }
         for j in 0..eq {
             finite(&schur.col_as_slice(j)[j..], "Hermitian Schur matrix")?;
+        }
+        Ok(())
+    }
+
+    fn parallel_columns(&self, eq: usize, workers: usize) -> bool {
+        if workers <= 1 || eq < 128 {
+            return false;
+        }
+        let mut count = 0;
+        for rows in self.blocks.iter().filter_map(BlockScaling::column_rows) {
+            count += 1;
+            if count >= 4 || (eq >= 256 && rows >= 128) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn assemble_column_batches(
+        &mut self,
+        layout: &Layout,
+        schur: &mut Matrix,
+        workers: usize,
+        batch_bytes: usize,
+    ) -> Result<()> {
+        // Consecutive batches preserve each column's serial summation order.
+        let mut remaining = self
+            .blocks
+            .iter()
+            .zip(&layout.blocks)
+            .filter(|(b, _)| b.column_rows().is_some())
+            .peekable();
+        let mut batch = Vec::new();
+        let mut active = Vec::new();
+        let h = &mut self.schur_work.h_buf;
+        while remaining.peek().is_some() {
+            batch.clear();
+            active.clear();
+            let mut entries = 0;
+            while let Some(&(block, spec)) = remaining.peek() {
+                let start = entries;
+                if let BlockScaling::Psd(psd) = block
+                    && let SchurAssembly::ActiveHessian(plan) = &psd.assembly
+                {
+                    let len = plan.active.len().pow(2);
+                    if entries > 0 && entries + len > batch_bytes / size_of::<f64>() {
+                        break;
+                    }
+                    entries += len;
+                    active.push((psd, plan, len));
+                }
+                batch.push((block, spec, start..entries));
+                remaining.next();
+            }
+            h.reserve_exact(entries.saturating_sub(h.len()));
+            h.resize(entries, 0.0);
+            if !active.is_empty() {
+                let chunk_size = active.len().div_ceil(workers);
+                std::thread::scope(|scope| {
+                    let mut tail = &mut h[..];
+                    for group in active.chunks(chunk_size) {
+                        let size = group.iter().map(|(_, _, len)| len).sum::<usize>();
+                        let mut panel = tail.split_off_mut(..size).unwrap();
+                        scope.spawn(move || {
+                            let _scope = crate::parallel::enter_parallel_scope();
+                            for &(psd, plan, len) in group {
+                                psd.fill_active_hessian(plan, panel.split_off_mut(..len).unwrap());
+                            }
+                        });
+                    }
+                });
+            }
+            crate::parallel::dense_columns(schur, workers, |first, columns| {
+                let mut work = SchurWork::default();
+                let mut target = SchurTarget::Columns { first, columns };
+                for (block, spec, range) in &batch {
+                    if let BlockScaling::Psd(psd) = block
+                        && let SchurAssembly::ActiveHessian(plan) = &psd.assembly
+                    {
+                        PsdBlock::accumulate_active_hessian(
+                            plan,
+                            &h[range.clone()],
+                            &mut work.y_buf,
+                            &mut target,
+                        );
+                    } else {
+                        Self::accumulate_block(block, spec, &mut work, &mut target);
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -2040,7 +2131,10 @@ impl Scaling {
                     let blocks = &self.blocks[first..end];
                     let width = specs[*count - 1].range.end - specs[0].range.start;
                     let dst = rest.split_off_mut(..width).unwrap();
-                    jobs.push(scope.spawn(move || apply_group(work, blocks, specs, dst)));
+                    jobs.push(scope.spawn(move || {
+                        let _scope = crate::parallel::enter_parallel_scope();
+                        apply_group(work, blocks, specs, dst)
+                    }));
                     first = end;
                 }
                 for job in jobs {
@@ -3048,6 +3142,98 @@ mod tests {
             });
         }
         check_block(sp_n, &sp_terms, sp_eq, "sparse_plan");
+    }
+
+    #[test]
+    fn single_large_phase_and_sparse_plans_use_parallel_columns() {
+        let eq = 256;
+        let side = 36;
+        for singleton in [true, false] {
+            let mut e = vec![vec![0.; side * side]; eq];
+            let mut row = 0;
+            for j in 1..side {
+                for k in j * j..(j + 1) * (j + 1) - 1 {
+                    if row < eq {
+                        e[row][if singleton { k } else { row }] =
+                            if row % 3 == 0 { -0.7 } else { 0.4 };
+                        row += 1;
+                    }
+                }
+            }
+            let layout = Layout::new(
+                &selector(&e, &vec![1.; side * side]),
+                &[ConeSpec::Zero(eq), ConeSpec::HermitianPsd(side)],
+            )
+            .unwrap();
+            let mut scaling = Scaling::new(&layout, 4).unwrap();
+            assert!(scaling.parallel_columns(eq, 4));
+            assert!(!scaling.parallel_columns(eq - 1, 4));
+            let BlockScaling::Psd(p) = &mut scaling.blocks[0] else {
+                unreachable!()
+            };
+            assert!(matches!(
+                (&p.assembly, singleton),
+                (SchurAssembly::Singleton(_), true) | (SchurAssembly::SparsePlan(_), false)
+            ));
+            p.set_scaling((0..side * side).map(|k| {
+                let (i, j) = (k % side, k / side);
+                Complex64::new(
+                    if i == j { 2. } else { 0.01 },
+                    (i as f64 - j as f64) * 0.002,
+                )
+            }))
+            .unwrap();
+            let mut serial = Matrix::zeros(eq, eq);
+            let mut parallel = serial.clone();
+            scaling.assemble_dense(&layout, &mut serial, 1).unwrap();
+            scaling.assemble_dense(&layout, &mut parallel, 4).unwrap();
+            assert!((&parallel - &serial).norm_max() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn active_hessians_share_a_batch_and_flush_at_the_byte_limit() {
+        let eq = 128;
+        let blocks = 5;
+        let mut e = vec![vec![0.; blocks * 4]; eq];
+        for (row, terms) in e.iter_mut().enumerate() {
+            for b in 0..blocks {
+                terms[4 * b] = 0.3 * (1 + b) as f64;
+                terms[4 * b + 1 + row % 3] = if row % 2 == 0 { 0.4 } else { -0.2 };
+            }
+        }
+        let mut cones = vec![ConeSpec::Zero(eq)];
+        cones.extend(std::iter::repeat_n(ConeSpec::HermitianPsd(2), blocks));
+        let layout = Layout::new(&selector(&e, &vec![1.; blocks * 4]), &cones).unwrap();
+        let mut scaling = Scaling::new(&layout, 4).unwrap();
+        for b in &mut scaling.blocks {
+            let BlockScaling::Psd(p) = b else {
+                unreachable!()
+            };
+            assert!(
+                matches!(&p.assembly,SchurAssembly::ActiveHessian(plan) if plan.active.len()==4)
+            );
+            p.set_scaling(
+                [
+                    Complex64::new(2., 0.),
+                    Complex64::new(0.3, -0.2),
+                    Complex64::new(0.3, 0.2),
+                    Complex64::new(3., 0.),
+                ]
+                .into_iter(),
+            )
+            .unwrap();
+        }
+        let mut serial = Matrix::zeros(eq, eq);
+        scaling.assemble_dense(&layout, &mut serial, 1).unwrap();
+        for (batch_size, last_blocks) in [(16 * 8 * 2, 1), (16 * 1024 * 1024, blocks)] {
+            let mut parallel = Matrix::zeros(eq, eq);
+            scaling
+                .assemble_dense_batched(&layout, &mut parallel, 4, batch_size)
+                .unwrap();
+            assert_eq!(scaling.schur_work.h_buf.len(), 16 * last_blocks);
+            assert!((&parallel - &serial).norm_max() <= 1e-12);
+        }
     }
 
     #[test]

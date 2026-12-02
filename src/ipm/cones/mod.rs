@@ -1,8 +1,6 @@
 //! Symmetric cone product for the native SDP IPM:
 //! `Zero`, `Nonnegative`, `SecondOrder`, `RealPsd`, and `HermitianPsd`.
 pub(crate) mod hermitian_psd;
-#[cfg(feature = "native-lapack")]
-pub(crate) mod native_eigen;
 pub(crate) mod real_psd;
 pub(crate) mod soc;
 
@@ -14,33 +12,246 @@ pub(crate) use soc::soc_violation;
 
 use colmat::dyn_stack::{MemBuffer, MemStack};
 use colmat::linalg::cholesky::llt::factor::{cholesky_in_place, cholesky_in_place_scratch};
-use colmat::traits::ComplexField;
 use std::ops::Range;
 
 /// The cap test overwrites one cone-owned matrix and reuses this LLT workspace.
-struct StepCholesky(MemBuffer);
-impl StepCholesky {
-    fn new<T: ComplexField>(side: usize) -> Self {
-        Self(MemBuffer::new(cholesky_in_place_scratch::<T>(
-            side,
-            colmat::Par::Seq.shape(),
-            Default::default(),
-        )))
+struct StepCholesky<T> {
+    scratch: MemBuffer,
+    backup: Vec<T>,
+}
+impl<T: crate::blas_lapack::DenseScalar> StepCholesky<T> {
+    fn new(side: usize) -> Self {
+        Self {
+            scratch: MemBuffer::new(cholesky_in_place_scratch::<T>(
+                side,
+                colmat::Par::Seq.shape(),
+                Default::default(),
+            )),
+            backup: Vec::new(),
+        }
     }
 
-    fn positive<T: ComplexField<Real = f64>>(&mut self, side: usize, a: &mut [T]) -> bool {
+    fn native(&mut self, n: usize, a: &mut [T]) -> Option<bool> {
+        if n < 16 || !T::has_potrf() {
+            return None;
+        }
+        self.backup.resize(a.len(), T::default());
+        // Only the lower triangle is initialized by the cap test.
+        for (j, (src, dst)) in a
+            .chunks_exact(n)
+            .zip(self.backup.chunks_exact_mut(n))
+            .enumerate()
+        {
+            dst[j..].copy_from_slice(&src[j..]);
+        }
+        match T::potrf(colmat::MatMut::from_column_major_slice_mut(a, n, n)) {
+            Ok(Some(true)) if Self::valid(n, a) => return Some(true),
+            Ok(Some(false)) => return Some(false),
+            _ => {}
+        }
+        for (j, (dst, src)) in a
+            .chunks_exact_mut(n)
+            .zip(self.backup.chunks_exact(n))
+            .enumerate()
+        {
+            dst[j..].copy_from_slice(&src[j..]);
+        }
+        None
+    }
+    fn valid(n: usize, a: &[T]) -> bool {
+        a.chunks_exact(n).enumerate().all(|(j, col)| {
+            T::real_part_impl(&col[j]) > 0.0 && col[j..].iter().all(T::is_finite_impl)
+        })
+    }
+    fn positive(&mut self, side: usize, a: &mut [T]) -> bool {
+        if let Some(spd) = self.native(side, a) {
+            return spd;
+        }
         cholesky_in_place(
             colmat::MatMut::from_column_major_slice_mut(a, side, side),
             Default::default(),
             colmat::Par::Seq,
-            MemStack::new(&mut self.0),
+            MemStack::new(&mut self.scratch),
             Default::default(),
         )
         .is_ok()
-            && a.chunks_exact(side).enumerate().all(|(j, col)| {
-                T::real_part_impl(&col[j]) > 0.0 && col[j..].iter().all(T::is_finite_impl)
-            })
+            && Self::valid(side, a)
     }
+    fn scaling_factor(&mut self, n: usize, a: &mut [T], par: colmat::Par<'_>) -> Option<()> {
+        match self.native(n, a) {
+            Some(true) => {}
+            other => {
+                if other == Some(false) {
+                    for (j, (dst, src)) in a
+                        .chunks_exact_mut(n)
+                        .zip(self.backup.chunks_exact(n))
+                        .enumerate()
+                    {
+                        dst[j..].copy_from_slice(&src[j..]);
+                    }
+                }
+                let chol = colmat::MatRef::from_column_major_slice(a, n, n)
+                    .llt(colmat::Side::Lower, par)
+                    .ok()?;
+                let l = chol.L();
+                for (j, col) in a.chunks_exact_mut(n).enumerate() {
+                    for i in j..n {
+                        col[i] = l[(i, j)];
+                    }
+                }
+            }
+        }
+        for (j, col) in a.chunks_exact_mut(n).enumerate() {
+            col[..j].fill(T::default());
+        }
+        Some(())
+    }
+}
+
+/// Form the NT factors from S and Z. On success the three matrix buffers
+/// contain R^-1, G = R R^H, and R. Callers can install all three by swapping.
+#[allow(clippy::too_many_arguments)]
+fn nt_scaling<T: crate::blas_lapack::DenseScalar>(
+    n: usize,
+    s_to_inverse: &mut [T],
+    z_to_g: &mut [T],
+    r: &mut [T],
+    lambda: &mut [f64],
+    inv_sqrt: &mut [f64],
+    chol: &mut StepCholesky<T>,
+    svd: &mut crate::blas_lapack::SvdWorkspace<T>,
+    mut par: colmat::Par<'_>,
+) -> Option<()> {
+    use crate::linalg::dense_product;
+    use colmat::{MatMut, MatRef};
+    chol.scaling_factor(n, s_to_inverse, par.reborrow())?;
+    chol.scaling_factor(n, z_to_g, par.reborrow())?;
+    let ls = MatRef::from_column_major_slice(s_to_inverse, n, n);
+    let lz = MatRef::from_column_major_slice(z_to_g, n, n);
+    dense_product(
+        MatMut::from_column_major_slice_mut(r, n, n),
+        lz.adjoint(),
+        ls,
+        par.reborrow(),
+    );
+    let portable;
+    let u = if n >= 24
+        && let Some((s, u, vt)) = svd.decompose(n, r)
+        && s.iter().all(|&v| v > 0.)
+    {
+        lambda.copy_from_slice(s);
+        dense_product(
+            MatMut::from_column_major_slice_mut(r, n, n),
+            ls,
+            vt.adjoint(),
+            par.reborrow(),
+        );
+        u
+    } else {
+        portable = MatRef::from_column_major_slice(r, n, n)
+            .thin_svd(par.reborrow())
+            .ok()?;
+        let s = portable.S().column_vector();
+        for (i, v) in lambda.iter_mut().enumerate() {
+            *v = T::real_part_impl(&s[i]);
+        }
+        dense_product(
+            MatMut::from_column_major_slice_mut(r, n, n),
+            ls,
+            portable.V(),
+            par.reborrow(),
+        );
+        portable.U()
+    };
+    for (scale, &s) in inv_sqrt.iter_mut().zip(&*lambda) {
+        if !s.is_finite() || s <= 0. {
+            return None;
+        }
+        *scale = s.sqrt().recip();
+    }
+    dense_product(
+        MatMut::from_column_major_slice_mut(s_to_inverse, n, n),
+        u.adjoint(),
+        lz.adjoint(),
+        par.reborrow(),
+    );
+    for (col, &scale) in r.chunks_exact_mut(n).zip(&*inv_sqrt) {
+        for v in col {
+            *v = T::mul_real_impl(v, &scale);
+        }
+    }
+    for col in s_to_inverse.chunks_exact_mut(n) {
+        for (v, scale) in col.iter_mut().zip(&*inv_sqrt) {
+            *v = T::mul_real_impl(v, scale);
+        }
+    }
+    let factor = MatRef::from_column_major_slice(r, n, n);
+    crate::linalg::hermitian_product(
+        MatMut::from_column_major_slice_mut(z_to_g, n, n),
+        factor,
+        factor.adjoint(),
+        par,
+    );
+    r.iter()
+        .chain(&*s_to_inverse)
+        .chain(&*z_to_g)
+        .all(T::is_finite_impl)
+        .then_some(())
+}
+
+/// Spectral part of the Gondzio correction, U (D - clamp(D)) U^H.
+#[allow(clippy::too_many_arguments)]
+fn spectral_shift<T: crate::blas_lapack::DenseScalar>(
+    n: usize,
+    matrix: &[T],
+    bounds: (f64, f64),
+    eigen: &mut crate::blas_lapack::EigenWorkspace<T>,
+    scratch: &mut [T],
+    output: &mut [T],
+    mut par: colmat::Par<'_>,
+) -> bool {
+    use colmat::{MatMut, MatRef};
+    let mut project =
+        |u: MatRef<'_, T>, values: &mut dyn Iterator<Item = f64>, par: colmat::Par<'_>| {
+            let mut any_nonzero = false;
+            for (j, value) in values.enumerate() {
+                if !value.is_finite() {
+                    return false;
+                }
+                let delta = value - value.clamp(bounds.0, bounds.1);
+                any_nonzero |= delta != 0.;
+                for (i, dst) in scratch[j * n..(j + 1) * n].iter_mut().enumerate() {
+                    *dst = T::mul_real_impl(&u[(i, j)], &delta);
+                }
+            }
+            if any_nonzero {
+                crate::linalg::dense_product(
+                    MatMut::from_column_major_slice_mut(output, n, n),
+                    MatRef::from_column_major_slice(scratch, n, n),
+                    u.adjoint(),
+                    par,
+                );
+            } else {
+                output.fill(T::default());
+            }
+            true
+        };
+    if (!T::IS_REAL || n >= 8)
+        && let Some((values, u)) = eigen.eigenvectors(n, matrix)
+    {
+        return project(u, &mut values.iter().copied(), par);
+    }
+    let Ok(eig) = MatRef::from_column_major_slice(matrix, n, n)
+        .self_adjoint_eigen(colmat::Side::Lower, par.reborrow())
+    else {
+        return false;
+    };
+    let values = eig.S().column_vector();
+    project(
+        eig.U(),
+        &mut (0..n).map(|i| T::real_part_impl(&values[i])),
+        par,
+    )
 }
 
 /// Specification of one primitive cone in a canonical SDP problem.
@@ -252,8 +463,12 @@ impl CompositeCone {
                     .each_mut()
                     .map(|buf| buf.split_off_mut(..width).unwrap());
                 let run = &run;
-                workers.push(scope.spawn(move || run(group, rows, parts)));
+                workers.push(scope.spawn(move || {
+                    let _scope = crate::parallel::enter_parallel_scope();
+                    run(group, rows, parts)
+                }));
             }
+            let _scope = crate::parallel::enter_parallel_scope();
             let tail = run(cones, ranges, outputs);
             workers
                 .into_iter()
@@ -613,5 +828,84 @@ impl CompositeCone {
                 (az.min(lz), a_s.min(ls))
             },
         )
+    }
+}
+
+#[cfg(all(test, feature = "native-lapack"))]
+mod scaling_test {
+    use crate::blas_lapack::DenseScalar;
+    use colmat::{MatRef, Par, Side};
+    use num_complex::Complex64;
+
+    pub(super) fn input(n: usize, complex: bool, dual: bool) -> Vec<f64> {
+        let mut packed = Vec::new();
+        for j in 0..n {
+            for i in 0..j {
+                let k = if dual { 5 * i + j } else { i + 7 * j };
+                packed.push(((k % 11) as f64 - 5.) * 0.002);
+                if complex {
+                    packed.push(((k % 13) as f64 - 6.) * 0.003);
+                }
+            }
+            packed.push(if dual {
+                1.2 + j as f64 * 0.11
+            } else {
+                1.7 + j as f64 * 0.13
+            });
+        }
+        packed
+    }
+
+    pub(super) fn check<T: DenseScalar>(
+        s: &[T],
+        z: &[T],
+        lambda: &[f64],
+        r: &[T],
+        rinv: &[T],
+        g: &[T],
+    ) {
+        let n = lambda.len();
+        let ls = MatRef::from_column_major_slice(s, n, n)
+            .llt(Side::Lower, Par::Seq)
+            .unwrap();
+        let lz = MatRef::from_column_major_slice(z, n, n)
+            .llt(Side::Lower, Par::Seq)
+            .unwrap();
+        let svd = (lz.L().adjoint() * ls.L()).thin_svd(Par::Seq).unwrap();
+        let mut expected_r = ls.L() * svd.V();
+        let mut expected_inv = svd.U().adjoint() * lz.L().adjoint();
+        for (j, &native) in lambda.iter().enumerate() {
+            let sigma = T::real_part_impl(&svd.S().column_vector()[j]);
+            assert!((native - sigma).abs() <= 1e-12);
+            let scale = sigma.sqrt().recip();
+            for i in 0..n {
+                expected_r[(i, j)] = T::mul_real_impl(&expected_r[(i, j)], &scale);
+                expected_inv[(j, i)] = T::mul_real_impl(&expected_inv[(j, i)], &scale);
+            }
+        }
+        let complex = |x: &T| Complex64::new(T::real_part_impl(x), T::imag_part_impl(x));
+        let expected_g = &expected_r * expected_r.adjoint();
+        for j in 0..n {
+            // Singular vectors have arbitrary phase. Its inverse acts on the
+            // matching row of R^-1, while G is phase independent.
+            let pivot = (0..n)
+                .max_by(|&i, &k| {
+                    T::abs_impl(&expected_r[(i, j)]).total_cmp(&T::abs_impl(&expected_r[(k, j)]))
+                })
+                .unwrap();
+            let ratio = complex(&r[pivot + j * n]) / complex(&expected_r[(pivot, j)]);
+            let phase = ratio / ratio.norm();
+            for i in 0..n {
+                assert!(
+                    (complex(&r[i + j * n]) - phase * complex(&expected_r[(i, j)])).norm() <= 1e-12
+                );
+                assert!(
+                    (complex(&rinv[j + i * n]) - phase.conj() * complex(&expected_inv[(j, i)]))
+                        .norm()
+                        <= 1e-12
+                );
+                assert!((complex(&g[i + j * n]) - complex(&expected_g[(i, j)])).norm() <= 1e-12);
+            }
+        }
     }
 }

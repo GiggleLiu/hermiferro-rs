@@ -6,6 +6,7 @@ pub(crate) mod direct_kkt;
 pub(crate) mod qdldl;
 pub(crate) mod solver;
 
+pub(crate) use cones::real_psd::RealEigenChecker;
 pub(crate) use cones::{CompositeCone, ConeBlock, HermitianEigenChecker, soc_violation};
 pub use cones::{ConeSpec, RealPsdCone, SecondOrderCone};
 pub use csc::CscMatrix;

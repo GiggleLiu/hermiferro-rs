@@ -1,13 +1,13 @@
 //! Native complex Hermitian positive semidefinite cone in trace-orthonormal
 //! upper-column interleaved `hvec` coordinates, backed directly by `colmat 0.34.0`
-//! and optional system LP64 `zheevd_`.
-#[cfg(feature = "native-lapack")]
-use super::native_eigen::NativeHermitianEigenWorkspace;
+//! and optional host or system LAPACK.
+use crate::linalg::dense_product;
 use crate::{Error, Result};
-use colmat::linalg::matmul::matmul;
-use colmat::{Accum, MatMut, MatRef, Par, Side};
+use colmat::{MatMut, MatRef, Par, Side};
 use num_complex::Complex64;
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
+
+type HermitianEigenWorkspace = crate::blas_lapack::EigenWorkspace<Complex64>;
 
 #[derive(Clone, Copy)]
 enum Coordinate {
@@ -84,14 +84,11 @@ fn matmul_into(
     let a = MatRef::from_column_major_slice(a, n, n);
     let b = MatRef::from_column_major_slice(b, n, n);
     let out = MatMut::from_column_major_slice_mut(out, n, n);
-    let one = Complex64::new(1.0, 0.0);
     match (op_a, op_b) {
-        (Op::Normal, Op::Normal) => matmul(out, Accum::Replace, a, b, one, par),
-        (Op::Normal, Op::Adjoint) => matmul(out, Accum::Replace, a, b.adjoint(), one, par),
-        (Op::Adjoint, Op::Normal) => matmul(out, Accum::Replace, a.adjoint(), b, one, par),
-        (Op::Adjoint, Op::Adjoint) => {
-            matmul(out, Accum::Replace, a.adjoint(), b.adjoint(), one, par)
-        }
+        (Op::Normal, Op::Normal) => dense_product(out, a, b, par),
+        (Op::Normal, Op::Adjoint) => dense_product(out, a, b.adjoint(), par),
+        (Op::Adjoint, Op::Normal) => dense_product(out, a.adjoint(), b, par),
+        (Op::Adjoint, Op::Adjoint) => dense_product(out, a.adjoint(), b.adjoint(), par),
     }
 }
 
@@ -178,7 +175,8 @@ enum Scaling {
 }
 
 struct HermitianConeData {
-    cap_llt: super::StepCholesky,
+    cap_llt: super::StepCholesky<Complex64>,
+    svd: crate::blas_lapack::SvdWorkspace<Complex64>,
     coordinates: Vec<Coordinate>,
     lambda: Vec<f64>,
     lambda_inv_sqrt: Vec<f64>,
@@ -191,8 +189,7 @@ struct HermitianConeData {
     tmp2: Vec<Complex64>,
     primal_step: StepCongruence,
     dual_step: StepCongruence,
-    #[cfg(feature = "native-lapack")]
-    eigen_workspace: NativeHermitianEigenWorkspace,
+    eigen_workspace: HermitianEigenWorkspace,
 }
 
 impl HermitianConeData {
@@ -228,7 +225,8 @@ impl HermitianPsdCone {
             threads: 1,
             n,
             data: Box::new(HermitianConeData {
-                cap_llt: super::StepCholesky::new::<Complex64>(n),
+                svd: Default::default(),
+                cap_llt: super::StepCholesky::<Complex64>::new(n),
                 coordinates,
                 lambda: vec![0.0; n],
                 lambda_inv_sqrt: vec![0.0; n],
@@ -241,8 +239,7 @@ impl HermitianPsdCone {
                 tmp2: scratch(),
                 primal_step: StepCongruence::new(if n > 1 { width } else { 0 }),
                 dual_step: StepCongruence::new(if n > 1 { width } else { 0 }),
-                #[cfg(feature = "native-lapack")]
-                eigen_workspace: NativeHermitianEigenWorkspace::default(),
+                eigen_workspace: HermitianEigenWorkspace::default(),
             }),
         };
         cone.set_identity_scaling();
@@ -293,13 +290,11 @@ impl HermitianPsdCone {
         }
         let f = &mut *self.data;
         unpack(n, &f.coordinates, z, &mut f.x);
-        #[cfg(not(feature = "native-lapack"))]
-        let spectrum = eigenvalues::<true>(self.threads, n, &f.x);
-        #[cfg(feature = "native-lapack")]
         let spectrum = f
             .eigen_workspace
             .values(n, &f.x)
-            .and_then(summarize::<true>);
+            .and_then(summarize::<true>)
+            .or_else(|| eigenvalues::<true>(self.threads, n, &f.x));
         spectrum.unwrap_or((f64::NAN, f64::NAN))
     }
 
@@ -351,88 +346,23 @@ impl HermitianPsdCone {
         }
         unpack(n, &f.coordinates, s, &mut f.x);
         unpack(n, &f.coordinates, z, &mut f.y);
-        crate::parallel::with_psd_par(self.threads, n, |mut par| {
-            let ls_llt = MatRef::from_column_major_slice(&f.x, n, n)
-                .llt(Side::Lower, par.reborrow())
-                .ok()?;
-            let lz_llt = MatRef::from_column_major_slice(&f.y, n, n)
-                .llt(Side::Lower, par.reborrow())
-                .ok()?;
-            let (ls_ref, lz_ref) = (ls_llt.L(), lz_llt.L());
-            f.x.fill(Complex64::default());
-            f.y.fill(Complex64::default());
-            for j in 0..n {
-                for i in j..n {
-                    f.x[i + j * n] = ls_ref[(i, j)];
-                    f.y[i + j * n] = lz_ref[(i, j)];
-                }
-            }
-            matmul_into(
-                par.reborrow(),
+        crate::parallel::with_psd_par(self.threads, n, |par| {
+            super::nt_scaling(
                 n,
-                &f.y,
-                Op::Adjoint,
-                &f.x,
-                Op::Normal,
+                &mut f.x,
+                &mut f.y,
                 &mut f.tmp1,
-            );
-            let svd = MatRef::from_column_major_slice(&f.tmp1, n, n)
-                .thin_svd(par.reborrow())
-                .ok()?;
-            let s_col = svd.S().column_vector();
-            for i in 0..n {
-                let value = s_col[i].re;
-                if !value.is_finite() || value <= 0.0 {
-                    return None;
-                }
-                f.lambda[i] = value;
-                f.lambda_inv_sqrt[i] = value.sqrt().recip();
-            }
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut f.tmp1, n, n),
-                Accum::Replace,
-                MatRef::from_column_major_slice(&f.x, n, n),
-                svd.V(),
-                Complex64::new(1.0, 0.0),
-                par.reborrow(),
-            );
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
-                Accum::Replace,
-                svd.U().adjoint(),
-                MatRef::from_column_major_slice(&f.y, n, n).adjoint(),
-                Complex64::new(1.0, 0.0),
-                par.reborrow(),
-            );
-            for (column, &scale) in f.tmp1.chunks_exact_mut(n).zip(&f.lambda_inv_sqrt) {
-                for value in column {
-                    *value *= scale;
-                }
-            }
-            for column in f.tmp2.chunks_exact_mut(n) {
-                for (value, &scale) in column.iter_mut().zip(&f.lambda_inv_sqrt) {
-                    *value *= scale;
-                }
-            }
-            let r = MatRef::from_column_major_slice(&f.tmp1, n, n);
-            crate::linalg::hermitian_product(
-                MatMut::from_column_major_slice_mut(&mut f.x, n, n),
-                r,
-                r.adjoint(),
+                &mut f.lambda,
+                &mut f.lambda_inv_sqrt,
+                &mut f.cap_llt,
+                &mut f.svd,
                 par,
-            );
-            if [f.tmp1.as_slice(), f.tmp2.as_slice(), f.x.as_slice()]
-                .into_iter()
-                .flatten()
-                .any(|v| !v.re.is_finite() || !v.im.is_finite())
-            {
-                return None;
-            }
-            f.r.copy_from_slice(&f.tmp1);
-            f.r_inv.copy_from_slice(&f.tmp2);
-            f.g.copy_from_slice(&f.x);
-            Some(())
-        })
+            )
+        })?;
+        std::mem::swap(&mut f.r, &mut f.tmp1);
+        std::mem::swap(&mut f.r_inv, &mut f.x);
+        std::mem::swap(&mut f.g, &mut f.y);
+        Some(())
     }
 
     pub(crate) fn get_hs(&self, packed: &mut [f64]) {
@@ -618,80 +548,18 @@ impl HermitianPsdCone {
                 f.x[j + i * n] = sym.conj();
             }
         }
-        #[cfg(feature = "native-lapack")]
-        {
-            let Some((vals, vecs)) = f.eigen_workspace.eigenvectors(n, &f.x) else {
-                return false;
-            };
-            let mut any_nonzero = false;
-            for j in 0..n {
-                let ev = vals[j];
-                if !ev.is_finite() {
-                    return false;
-                }
-                let neg_delta = ev - ev.clamp(lo, hi);
-                if neg_delta != 0.0 {
-                    any_nonzero = true;
-                }
-                let src = &vecs[j * n..(j + 1) * n];
-                let dst = &mut f.tmp1[j * n..(j + 1) * n];
-                for (d, &u) in dst.iter_mut().zip(src) {
-                    *d = u * neg_delta;
-                }
-            }
-            if !any_nonzero {
-                out.fill(0.0);
-                return true;
-            }
-            crate::parallel::with_psd_par(self.threads, n, |par| {
-                matmul(
-                    MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
-                    Accum::Replace,
-                    MatRef::from_column_major_slice(&f.tmp1, n, n),
-                    MatRef::from_column_major_slice(vecs, n, n).adjoint(),
-                    Complex64::new(1.0, 0.0),
-                    par,
-                )
-            });
-        }
-        #[cfg(not(feature = "native-lapack"))]
-        {
-            let Ok(eig) = crate::parallel::with_psd_par(self.threads, n, |par| {
-                MatRef::from_column_major_slice(&f.x, n, n).self_adjoint_eigen(Side::Lower, par)
-            }) else {
-                return false;
-            };
-            let vals = eig.S().column_vector();
-            let u = eig.U();
-            let mut any_nonzero = false;
-            for j in 0..n {
-                let ev = vals[j].re;
-                if !ev.is_finite() {
-                    return false;
-                }
-                let neg_delta = ev - ev.clamp(lo, hi);
-                if neg_delta != 0.0 {
-                    any_nonzero = true;
-                }
-                let dst = &mut f.tmp1[j * n..(j + 1) * n];
-                for (i, d) in dst.iter_mut().enumerate() {
-                    *d = u[(i, j)] * neg_delta;
-                }
-            }
-            if !any_nonzero {
-                out.fill(0.0);
-                return true;
-            }
-            crate::parallel::with_psd_par(self.threads, n, |par| {
-                matmul(
-                    MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
-                    Accum::Replace,
-                    MatRef::from_column_major_slice(&f.tmp1, n, n),
-                    u.adjoint(),
-                    Complex64::new(1.0, 0.0),
-                    par,
-                )
-            });
+        if !crate::parallel::with_psd_par(self.threads, n, |par| {
+            super::spectral_shift(
+                n,
+                &f.x,
+                (lo, hi),
+                &mut f.eigen_workspace,
+                &mut f.tmp1,
+                &mut f.tmp2,
+                par,
+            )
+        }) {
+            return false;
         }
         for (dest, val) in out
             .iter_mut()
@@ -788,13 +656,11 @@ impl HermitianPsdCone {
         if step_cap_feasible(n, &f.tmp2, cap, &mut f.x, &mut f.cap_llt) {
             return cap;
         }
-        #[cfg(not(feature = "native-lapack"))]
-        let spectrum = eigenvalues::<false>(self.threads, n, &f.tmp2);
-        #[cfg(feature = "native-lapack")]
         let spectrum = f
             .eigen_workspace
             .values(n, &f.tmp2)
-            .and_then(summarize::<false>);
+            .and_then(summarize::<false>)
+            .or_else(|| eigenvalues::<false>(self.threads, n, &f.tmp2));
         let Some((minimum, _)) = spectrum else {
             return 0.0;
         };
@@ -832,7 +698,7 @@ fn step_cap_feasible(
     delta: &[Complex64],
     cap: f64,
     scratch: &mut [Complex64],
-    cap_llt: &mut super::StepCholesky,
+    cap_llt: &mut super::StepCholesky<Complex64>,
 ) -> bool {
     if !cap.is_finite() || cap <= 0.0 {
         return false;
@@ -863,7 +729,6 @@ fn step_cap_feasible(
     cap_llt.positive(n, scratch)
 }
 
-#[cfg(not(feature = "native-lapack"))]
 fn eigenvalues<const POSITIVE_SUM: bool>(
     threads: usize,
     n: usize,
@@ -895,8 +760,7 @@ fn summarize<const POSITIVE_SUM: bool>(values: &[f64]) -> Option<(f64, f64)> {
 #[derive(Default)]
 pub(crate) struct HermitianEigenChecker {
     matrix: Vec<Complex64>,
-    #[cfg(feature = "native-lapack")]
-    eigen: NativeHermitianEigenWorkspace,
+    eigen: HermitianEigenWorkspace,
 }
 
 impl HermitianEigenChecker {
@@ -916,25 +780,18 @@ impl HermitianEigenChecker {
             for i in 0..j {
                 let z = Complex64::new(v[k], v[k + 1]) * FRAC_1_SQRT_2;
                 self.matrix[j + i * n] = z.conj();
-                #[cfg(not(feature = "native-lapack"))]
-                {
-                    self.matrix[i + j * n] = z;
-                }
+                self.matrix[i + j * n] = z;
                 k += 2;
             }
             self.matrix[j + j * n] = Complex64::new(v[k], 0.0);
             k += 1;
         }
-        #[cfg(feature = "native-lapack")]
-        let values = self
-            .eigen
-            .values(n, &self.matrix)
-            .ok_or_else(|| Error::new("native Hermitian eigenvalue computation failed"))?;
-        #[cfg(not(feature = "native-lapack"))]
+        if let Some(values) = self.eigen.values(n, &self.matrix) {
+            return Ok(values[0]);
+        }
         let owned_values = MatRef::from_column_major_slice(&self.matrix, n, n)
             .self_adjoint_eigenvalues(Side::Lower, Par::Seq)
             .map_err(|_| Error::new("colmat Hermitian eigenvalue computation failed"))?;
-        #[cfg(not(feature = "native-lapack"))]
         let values = owned_values.as_slice();
         crate::finite(values, "Hermitian eigenvalues")?;
         Ok(values.iter().copied().fold(f64::INFINITY, f64::min))
@@ -955,7 +812,7 @@ mod step_tests {
             Complex64::ZERO,
         ];
         let mut matrix = delta;
-        let mut chol = super::super::StepCholesky::new::<Complex64>(2);
+        let mut chol = super::super::StepCholesky::<Complex64>::new(2);
         for (cap, expected) in [(0.49, true), (0.5, false), (0.51, false), (f64::NAN, false)] {
             assert_eq!(
                 step_cap_feasible(2, &delta, cap, &mut matrix, &mut chol),
@@ -963,4 +820,20 @@ mod step_tests {
             );
         }
     }
+}
+
+#[cfg(all(test, feature = "native-lapack"))]
+#[test]
+fn hermitian_nt_scaling_matches_colmat_svd() {
+    let n = 32;
+    let s = super::scaling_test::input(n, true, false);
+    let z = super::scaling_test::input(n, true, true);
+    let mut cone = HermitianPsdCone::new(n);
+    assert!(cone.update_scaling(&s, &z));
+    let d = &cone.data;
+    let mut sm = vec![Complex64::ZERO; n * n];
+    let mut zm = sm.clone();
+    unpack(n, &d.coordinates, &s, &mut sm);
+    unpack(n, &d.coordinates, &z, &mut zm);
+    super::scaling_test::check(&sm, &zm, &d.lambda, &d.r, &d.r_inv, &d.g);
 }

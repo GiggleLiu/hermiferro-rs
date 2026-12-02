@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4
+
+- Unify linked (`native-lapack`) and optional runtime host-registered BLAS/LAPACK dispatch in `src/blas_lapack.rs` with full LP64 (`int32_t`) and ILP64 (`int64_t`) support across 10 Fortran kernels (`dpotrf`, `dpotrs`, `dtrsv`, `zpotrf`, `dsyevd`, `zheevd`, `dgemm`, `zgemm`, `dgesdd`, `zgesdd`), fail-closed `colmat` fallback, and a panic-safe thread-local parallel scope guard to prevent oversubscription in non-reentrant host BLAS pools.
+- Add additive C FFI symbols `hermiferro_has_native_lapack` and `hermiferro_register_lapack` (`HermiferroLapackTable`) so external hosts (e.g., Julia/MKL/custom BLAS) can register LP64 or ILP64 kernels at runtime.
+- Accelerate `RealPsdCone` and `HermitianPsdCone` NT scaling (`dpotrf`/`zpotrf`, `dgesdd`/`zgesdd`), eigendecompositions (`dsyevd`/`zheevd`), step feasibility (`StepCholesky`), and `dgemm`/`zgemm` congruences and `MatrixSpace` products through one shared `DenseScalar` path.
+- Parallelize single-block `Singleton` (`PhaseRows`) and `SparsePlan` Hermitian Schur assembly when `eq >= 256` with contiguous column reads, and deduplicate parallel `ActiveHessian` local Hessian construction into bounded 16 MiB batches.
+
 ## 0.1.3
 
 - Stabilize late-iteration `RealSchur` convergence (fixing `ubuntu-latest x86_64` `NUMERICAL_ERROR` on order-3 I3322) by evaluating ill-conditioned `BlockKktBackend` congruences via the unsquared NT factor `R (R^T X R) R^T`, adding regularized dense Schur Cholesky retries (`SpdFactor::factor_schur`), and adding an exact square-root QR KKT fallback (`SchurQr`) when normal-equations Cholesky loses conditioning.

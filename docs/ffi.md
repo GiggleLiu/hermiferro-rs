@@ -1,7 +1,7 @@
 # Optional C ABI (version 1 + Binary ABI v2)
 
 Build the shared library with `cargo build --release --locked -j1 --features ffi`.
-Add `native-lapack` to the feature list for the documented system LAPACK backend. The library is `libhermiferro.dylib` on macOS, `libhermiferro.so` on Linux, and `hermiferro.dll` on Windows. The numerical native backend's target restrictions still apply. No additional dependencies are introduced by `ffi`.
+Add `native-lapack` to the feature list for the documented system LAPACK backend. The library is `libhermiferro.dylib` on macOS, `libhermiferro.so` on Linux, and `hermiferro.dll` on Windows. The linked backend supports 64-bit macOS and GNU/Linux. A portable build can also call kernels supplied by the host on Windows, Linux, or macOS. No additional dependencies are introduced by `ffi`.
 
 ```c
 #include <stddef.h>
@@ -53,6 +53,28 @@ The default native HSD-IPM engine (`{"engine":"ipm"}`) is built into every `ffi`
 The boundary catches unwinding Rust panics; it cannot catch undefined behavior, process aborts, allocation failure aborts, or native-library faults. Diagnostics and internal solver success do not replace independent application checks.
 
 Rust callers with the feature enabled may use `hermiferro::ffi::solve_json(problem: &str, settings: &str) -> String`, which returns the same JSON without raw-pointer ownership. The ABI version is separate from the package version. Check it before calling the solve entry point.
+
+## Host BLAS/LAPACK registration
+
+A host that already loads BLAS/LAPACK can install its Fortran entry points once before solving.
+
+```c
+typedef struct {
+    size_t struct_size;
+    uint32_t int_width, trailing_char_len, concurrent_safe;
+    const void *dpotrf, *dpotrs, *dtrsv, *zpotrf, *dsyevd, *zheevd;
+    const void *dgemm, *zgemm, *dgesdd, *zgesdd;
+} HermiferroLapackTable;
+
+uint32_t hermiferro_has_native_lapack(void);
+uint32_t hermiferro_register_lapack(const HermiferroLapackTable *table);
+```
+
+Zero-initialize the table, set `struct_size = sizeof(table)`, and supply at least one routine. Each address must implement the standard column-major Fortran interface. Set `int_width` to 4 for LP64 or 8 for ILP64, including 64-bit dimensions, INFO, and integer work arrays. Set `trailing_char_len` to 1 for a trailing `size_t` of value one per character argument, or 0 for an ABI without hidden lengths. All routines in one table must use the same ABI. For example, Julia hosts can supply the matching ILP64 `*_64_` symbols from libblastrampoline.
+
+Set `concurrent_safe` to 0 to keep calls outside the solver's parallel worker scopes, or 1 to allow calls from workers. Independent top-level solves can enter the host library concurrently. Hosts that require serial entry must serialize those solves. Missing routines use colmat.
+
+Registration returns 1 on installation and 0 for invalid input, repeat registration, or a build with linked LAPACK. The solver copies the table. Keep the code behind each address loaded and callable for the lifetime of the solver library. The capability probe returns 1 for an active linked backend or an installed table, including a partial table.
 
 ## Shared-library validation
 

@@ -212,6 +212,7 @@ impl SparseSchurSolver {
                 let chunk = values.split_off_mut(..ptr[end] - ptr[first]).unwrap();
                 let fill = &fill;
                 jobs.push(scope.spawn(move || {
+                    let _scope = crate::parallel::enter_parallel_scope();
                     fill(SparseColumns {
                         first,
                         ptr: &ptr[first..=end],

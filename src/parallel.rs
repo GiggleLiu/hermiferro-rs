@@ -2,6 +2,29 @@
 use colmat::Par;
 use std::sync::{Mutex, OnceLock, TryLockError};
 
+thread_local! {
+    static PARALLEL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn in_parallel_scope() -> bool {
+    PARALLEL_DEPTH.get() != 0
+}
+
+/// The guard must drop on the thread that entered the scope.
+#[must_use]
+pub(crate) struct ParallelScope(std::marker::PhantomData<std::rc::Rc<()>>);
+
+pub(crate) fn enter_parallel_scope() -> ParallelScope {
+    PARALLEL_DEPTH.set(PARALLEL_DEPTH.get() + 1);
+    ParallelScope(std::marker::PhantomData)
+}
+
+impl Drop for ParallelScope {
+    fn drop(&mut self) {
+        PARALLEL_DEPTH.set(PARALLEL_DEPTH.get() - 1);
+    }
+}
+
 pub(crate) fn worker_count(requested: usize) -> usize {
     static AVAILABLE: OnceLock<usize> = OnceLock::new();
     if requested <= 1 {
@@ -87,7 +110,10 @@ pub(crate) fn dense_columns(
             let (panel, rest) = remaining.split_at_col_mut(chunk.min(width - first));
             remaining = rest;
             let f = &f;
-            jobs.push(scope.spawn(move || f(first, panel)));
+            jobs.push(scope.spawn(move || {
+                let _scope = enter_parallel_scope();
+                f(first, panel)
+            }));
         }
         for job in jobs {
             job.join().unwrap()?;

@@ -255,6 +255,7 @@ impl SparseSchur {
                         let chunk_start = start_q;
                         start_q += col_chunk.len();
                         scope.spawn(move || {
+                            let _scope = crate::parallel::enter_parallel_scope();
                             if col_chunk.is_empty() {
                                 return;
                             }
@@ -590,6 +591,7 @@ fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix, work
                 jobs.push((
                     first..last,
                     scope.spawn(move || {
+                        let _scope = crate::parallel::enter_parallel_scope();
                         let mut values = Vec::with_capacity((first..last).map(|p| width - p).sum());
                         general_contractions(block, w, first..last, |_, row| {
                             values.extend_from_slice(row)

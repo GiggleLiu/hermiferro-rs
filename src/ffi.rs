@@ -6,6 +6,33 @@ use serde_json::Value;
 use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+pub use crate::blas_lapack::HermiferroLapackTable;
+
+/// Return one when a linked backend or a registered host table is active.
+#[unsafe(no_mangle)]
+pub extern "C" fn hermiferro_has_native_lapack() -> u32 {
+    u32::from(crate::blas_lapack::active())
+}
+
+/// Install a process-lifetime host table. Return one only for the first successful install.
+///
+/// # Safety
+/// A non-null pointer must be aligned and readable for its size field and, if
+/// sufficiently large, the whole current table. Each non-null address must
+/// implement the named Fortran routine with the stated ABI and stay callable
+/// until this library is unloaded. The caller guarantees the concurrency contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hermiferro_register_lapack(table: *const HermiferroLapackTable) -> u32 {
+    catch_unwind(|| {
+        if table.is_null() || unsafe { (*table).struct_size } < size_of::<HermiferroLapackTable>() {
+            return 0;
+        }
+        // SAFETY: the caller supplies the full table and the executable pointers.
+        u32::from(unsafe { crate::blas_lapack::register(table.read()) })
+    })
+    .unwrap_or(0)
+}
+
 /// Maximum bytes in either input, checked before constructing a borrowed slice.
 pub const MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
 

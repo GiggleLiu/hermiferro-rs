@@ -9,24 +9,26 @@ pub(crate) fn hermitian_product<T, R>(
     rhs: colmat::MatRef<'_, R>,
     par: colmat::Par<'_>,
 ) where
-    T: colmat::traits::ComplexField,
+    T: crate::blas_lapack::DenseScalar,
     R: colmat::traits::Conjugate<Canonical = T>,
 {
     use colmat::linalg::matmul::triangular::{
         BlockStructure::{Rectangular, TriangularUpper},
         matmul,
     };
-    matmul(
-        out.as_mut(),
-        TriangularUpper,
-        colmat::Accum::Replace,
-        lhs,
-        Rectangular,
-        rhs,
-        Rectangular,
-        T::one_impl(),
-        par,
-    );
+    if out.nrows() < 32 || !crate::blas_lapack::try_gemm(out.as_mut(), lhs, rhs) {
+        matmul(
+            out.as_mut(),
+            TriangularUpper,
+            colmat::Accum::Replace,
+            lhs,
+            Rectangular,
+            rhs,
+            Rectangular,
+            T::one_impl(),
+            par,
+        );
+    }
     for j in 0..out.ncols() {
         if !T::IS_REAL {
             out[(j, j)] = T::from_real_impl(&T::real_part_impl(&out[(j, j)]));
@@ -34,6 +36,22 @@ pub(crate) fn hermitian_product<T, R>(
         for i in 0..j {
             out[(j, i)] = T::conj_impl(&out[(i, j)]);
         }
+    }
+}
+
+/// Dense replacement product for real and complex cone kernels.
+pub(crate) fn dense_product<
+    T: crate::blas_lapack::DenseScalar,
+    A: colmat::traits::Conjugate<Canonical = T>,
+    B: colmat::traits::Conjugate<Canonical = T>,
+>(
+    mut out: colmat::MatMut<'_, T>,
+    a: colmat::MatRef<'_, A>,
+    b: colmat::MatRef<'_, B>,
+    par: colmat::Par<'_>,
+) {
+    if out.nrows() < 32 || !crate::blas_lapack::try_gemm(out.as_mut(), a, b) {
+        colmat::linalg::matmul::matmul(out, colmat::Accum::Replace, a, b, T::one_impl(), par);
     }
 }
 
@@ -49,7 +67,7 @@ pub(crate) fn nt_scaling_ill_conditioned(side: usize, r_frob_sq: f64, r_inv_frob
     !prod.is_finite() || prod >= 1e3 * n * n
 }
 
-pub(crate) fn nt_congruence<T: colmat::traits::ComplexField>(
+pub(crate) fn nt_congruence<T: crate::blas_lapack::DenseScalar>(
     g: colmat::MatRef<'_, T>,
     factor: Option<colmat::MatRef<'_, T>>,
     mut x: colmat::MatMut<'_, T>,
@@ -57,36 +75,13 @@ pub(crate) fn nt_congruence<T: colmat::traits::ComplexField>(
     out: colmat::MatMut<'_, T>,
     mut par: colmat::Par<'_>,
 ) {
-    use colmat::Accum::Replace;
-    use colmat::linalg::matmul::matmul;
     if let Some(r) = factor {
-        matmul(
-            scratch.as_mut(),
-            Replace,
-            r.adjoint(),
-            x.as_ref(),
-            T::one_impl(),
-            par.reborrow(),
-        );
+        dense_product(scratch.as_mut(), r.adjoint(), x.as_ref(), par.reborrow());
         hermitian_product(x.as_mut(), scratch.as_ref(), r, par.reborrow());
-        matmul(
-            scratch.as_mut(),
-            Replace,
-            r,
-            x.as_ref(),
-            T::one_impl(),
-            par.reborrow(),
-        );
+        dense_product(scratch.as_mut(), r, x.as_ref(), par.reborrow());
         hermitian_product(out, scratch.as_ref(), r.adjoint(), par);
     } else {
-        matmul(
-            scratch.as_mut(),
-            Replace,
-            g,
-            x.as_ref(),
-            T::one_impl(),
-            par.reborrow(),
-        );
+        dense_product(scratch.as_mut(), g, x.as_ref(), par.reborrow());
         hermitian_product(out, scratch.as_ref(), g, par);
     }
 }
@@ -112,7 +107,7 @@ pub(crate) fn norm(a: &[f64]) -> f64 {
     scale * sum_sq.sqrt()
 }
 
-/// Compile-time Cholesky selection; solves and refinement continue to use colmat.
+/// Compile-time Cholesky provider for this build.
 pub const fn cholesky_backend() -> &'static str {
     #[cfg(not(feature = "native-lapack"))]
     {
@@ -211,6 +206,12 @@ pub fn smat(x: &[f64], n: usize) -> Result<Matrix> {
     }
     crate::finite(x, "svec")?;
     let mut out = Matrix::zeros(n, n);
+    unpack_symmetric(x, out.as_mut());
+    Ok(out)
+}
+
+pub(crate) fn unpack_symmetric(x: &[f64], mut out: colmat::MatMut<'_, f64>) {
+    let n = out.nrows();
     let mut k = 0;
     for j in 0..n {
         for i in 0..=j {
@@ -225,7 +226,6 @@ pub fn smat(x: &[f64], n: usize) -> Result<Matrix> {
             k += 1;
         }
     }
-    Ok(out)
 }
 pub fn pack_blocks(blocks: &[Matrix]) -> Result<Vec<f64>> {
     let mut out = Vec::new();
@@ -352,12 +352,9 @@ impl SpdFactor {
         if n == 0 || n != a.ncols() {
             return Err(Error::new("expected nonempty square matrix"));
         }
-        #[cfg(feature = "native-lapack")]
-        {
-            let _ = threads;
-            crate::native_lapack::try_factor_lower_in_place(a)
+        if let Some(success) = crate::blas_lapack::dpotrf(a.as_mut())? {
+            return Ok(success);
         }
-        #[cfg(not(feature = "native-lapack"))]
         {
             use colmat::dyn_stack::{MemBuffer, MemStack};
             use colmat::linalg::cholesky::llt::factor::{
@@ -461,11 +458,16 @@ impl SpdFactor {
         check_finite(rhs)
     }
     fn solve_in_place(&self, rhs: &mut Matrix) -> Result<()> {
-        #[cfg(feature = "native-lapack")]
-        {
-            crate::native_lapack::solve_lower_in_place(&self.l, rhs)
+        if rhs.ncols() == 1 {
+            let x = rhs.col_as_slice_mut(0);
+            if crate::blas_lapack::dtrsv(self.l.as_ref(), x, false)? {
+                crate::blas_lapack::dtrsv(self.l.as_ref(), x, true)?;
+                return Ok(());
+            }
         }
-        #[cfg(not(feature = "native-lapack"))]
+        if crate::blas_lapack::dpotrs(self.l.as_ref(), rhs.as_mut())? {
+            return Ok(());
+        }
         {
             // A single RHS streams the factor. Only the largest systems in
             // the Schur benchmarks amortize splitting this work two ways.

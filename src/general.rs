@@ -3,7 +3,7 @@ use crate::ipm::{
     CandidateCheck, ConeSpec, CscMatrix, HermitianEigenChecker, IpmSettings, IpmSolution,
     IpmSolver, IpmStatus, soc_violation,
 };
-use crate::linalg::{self, dot, inf_norm, norm};
+use crate::linalg::{dot, inf_norm, norm};
 use crate::{CanonicalProblem, Error, Result, finite};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -106,6 +106,7 @@ fn cone_violation(p: &CanonicalProblem, v: &[f64], dual: bool) -> Result<f64> {
     let mut offset = p.zero_rows;
     let hermitian = p.hermitian_mask()?;
     let soc = p.soc_mask(&hermitian)?;
+    let mut real_checker = crate::ipm::RealEigenChecker::default();
     let mut hermitian_checker = HermitianEigenChecker::default();
     for (index, &block) in p.blocks.iter().enumerate() {
         let width = p.cone_block_width(index, hermitian[index], soc[index])?;
@@ -117,8 +118,7 @@ fn cone_violation(p: &CanonicalProblem, v: &[f64], dual: bool) -> Result<f64> {
         } else if block < 0 {
             slice.iter().fold(0.0_f64, |m, x| m.max(-x))
         } else {
-            let matrix = linalg::smat(slice, block as usize)?;
-            (-linalg::min_eigenvalue(&matrix)?).max(0.0)
+            (-real_checker.min_eigenvalue(slice, block as usize)?).max(0.0)
         };
         violation = violation.max(local);
         offset += width;
@@ -274,10 +274,6 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
         .map_err(|_| Error::new("general max_iterations exceeds u32"))?;
     let _ = u32::try_from(settings.num_threads)
         .map_err(|_| Error::new("general num_threads exceeds u32"))?;
-    #[cfg(all(target_os = "linux", target_env = "gnu", feature = "native-lapack"))]
-    if !p.hermitian_blocks.is_empty() {
-        crate::native_lapack::check_openblas_lp64()?;
-    }
     let reduction = EqualityReduction::new(p);
     let mut cones = Vec::new();
     if reduction.zero_rows > 0 {
@@ -680,10 +676,8 @@ impl SolveRun<'_> {
         out.schur_backend = (backend != KktBackend::Generic).then(|| {
             if used_sparse_schur {
                 "sparse-colmat-0.34.0-llt".into()
-            } else if cfg!(feature = "native-lapack") {
-                format!("{}+dpotrs", linalg::cholesky_backend())
             } else {
-                linalg::cholesky_backend().into()
+                crate::blas_lapack::dense_schur_backend()
             }
         });
         out.seconds = started.elapsed().as_secs_f64();
@@ -794,17 +788,8 @@ impl SolveRun<'_> {
             requested_tolerance: self.requested_tolerance,
             optimizer_tolerance,
             equality_rows_removed: self.p.zero_rows - reduction.zero_rows,
-            blas_backend: if cfg!(feature = "native-lapack") && !self.p.hermitian_blocks.is_empty()
-            {
-                if cfg!(target_os = "macos") {
-                    "colmat-0.34.0+accelerate-lp64-zheevd"
-                } else {
-                    "colmat-0.34.0+openblas-lp64-zheevd"
-                }
-            } else {
-                "colmat-0.34.0"
-            }
-            .into(),
+            blas_backend: crate::blas_lapack::blas_backend(!self.p.hermitian_blocks.is_empty())
+                .into(),
             status: "time_limit".into(),
             solution_kind: "none".into(),
             x: Vec::new(),
