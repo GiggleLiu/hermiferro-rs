@@ -28,6 +28,12 @@ pub(crate) trait SchurBackend: Send + Sync {
         Ok(false)
     }
 
+    /// Lazily materialize a square-root QR fallback after Cholesky refinement stalls.
+    /// Returns `true` when a new square-root factor was built and the solve should retry.
+    fn activate_square_root(&mut self) -> bool {
+        false
+    }
+
     /// Whether the IPM should use affine slack recovery with this KKT backend.
     fn use_affine_slack_recovery(&self) -> bool;
 
@@ -189,12 +195,12 @@ impl<B: SchurBackend> StructuredKkt<B> {
         Self::residual_with_congruence(backend, rhs, x, error, work)
     }
 
-    fn refined(&mut self, settings: &IpmSettings) -> Result<()> {
+    fn refine_current(&mut self, settings: &IpmSettings) -> Result<(f64, f64)> {
         let backend = &mut self.backend;
         let work = &mut self.work;
         Self::solve_once(backend, &self.rhs, &mut self.solution, work)?;
         if !settings.iterative_refinement_enable {
-            return Ok(());
+            return Ok((0.0, 0.0));
         }
         self.hv.copy_from_slice(&work.h);
         let mut norm = Self::residual_with_congruence(
@@ -233,12 +239,32 @@ impl<B: SchurBackend> StructuredKkt<B> {
                 if ratio > 1.0 {
                     std::mem::swap(&mut self.solution, &mut self.trial);
                     std::mem::swap(&mut self.hv, &mut self.trial_hv);
+                    norm = next;
                 }
                 break;
             }
             std::mem::swap(&mut self.solution, &mut self.trial);
             std::mem::swap(&mut self.hv, &mut self.trial_hv);
             norm = next;
+        }
+        Ok((norm, tolerance))
+    }
+
+    fn refined(&mut self, settings: &IpmSettings) -> Result<()> {
+        let (norm, tolerance) = self.refine_current(settings)?;
+        if settings.iterative_refinement_enable
+            && settings.iterative_refinement_max_iter > 1
+            && norm > 1e2 * tolerance
+            && self.backend.activate_square_root()
+        {
+            let best_solution = self.solution.clone();
+            if let Ok((qr_norm, _)) = self.refine_current(settings) {
+                if !(qr_norm.is_finite() && qr_norm <= norm) {
+                    self.solution.copy_from_slice(&best_solution);
+                }
+            } else {
+                self.solution.copy_from_slice(&best_solution);
+            }
         }
         // Match upstream's finite-result convention; original-data acceptance
         // is independently enforced after the outer solve.

@@ -189,6 +189,7 @@ struct HermitianConeData {
     tmp2: Vec<Complex64>,
     primal_step: StepCongruence,
     dual_step: StepCongruence,
+    primal_binding: bool,
     eigen_workspace: HermitianEigenWorkspace,
 }
 
@@ -239,6 +240,7 @@ impl HermitianPsdCone {
                 tmp2: scratch(),
                 primal_step: StepCongruence::new(if n > 1 { width } else { 0 }),
                 dual_step: StepCongruence::new(if n > 1 { width } else { 0 }),
+                primal_binding: false,
                 eigen_workspace: HermitianEigenWorkspace::default(),
             }),
         };
@@ -570,11 +572,27 @@ impl HermitianPsdCone {
         out.iter().all(|v| v.is_finite())
     }
 
-    pub(crate) fn step_length(&mut self, dz: &[f64], ds: &[f64], cap: f64) -> (f64, f64) {
-        (
-            self.step_component(dz, false, cap),
-            self.step_component(ds, true, cap),
-        )
+    pub(crate) fn joint_step_length(&mut self, dz: &[f64], ds: &[f64], cap: f64) -> f64 {
+        if self.data.primal_binding {
+            let a_s = self.step_component(ds, true, cap);
+            if a_s <= 0.0 {
+                return a_s;
+            }
+            let az = self.step_component(dz, false, a_s);
+            if az < a_s {
+                self.data.primal_binding = false;
+            }
+            return az.min(a_s);
+        }
+        let az = self.step_component(dz, false, cap);
+        if az <= 0.0 {
+            return az;
+        }
+        let a_s = self.step_component(ds, true, az);
+        if a_s < az {
+            self.data.primal_binding = true;
+        }
+        az.min(a_s)
     }
 
     fn apply_congruence(&mut self, scaling: Scaling, op: Op, y: &mut [f64], x: &[f64]) {

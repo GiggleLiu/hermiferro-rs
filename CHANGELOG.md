@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5
+
+- Replace `general_contractions` in `src/schur.rs` with a precomputed flat-CSR `FastBlockPlan`: splits rows via a greedy cost model (`F1_TO_F2_RATIO = 16`) into a branchless column-bucketed light-row kernel (parallelized only above 200,000 pairs) and a 4-row batched matrix-space heavy-row kernel (sharing CSR loads across 4 matrices via `dgemm` or zero-copy 4-column SIMD with direct disjoint-column writes and work-balanced prefix chunking), speeding up `i3322-order3` Schur assembly by 6x-8.8x.
+- Make `SchurQr` lazy in `BlockKktBackend` (`src/block_kkt.rs`, `src/structured_kkt.rs`, `src/block_diagonal.rs`): build the square-root QR fallback eagerly only when normal-equation Cholesky needed diagonal regularization, or on demand when iterative refinement stalls (`norm > 1e2 * tol`).
+- Optimize real and Hermitian PSD cone kernels (`src/ipm/cones/`): restrict `spectral_shift` to active eigenvectors when at most `n/2` fall outside `[lo, hi]`, reuse the step congruence cache in `RealPsdCone::combined_ds_shift`, and add `joint_step_length` with a binding-side predictor so the non-binding side validates via Cholesky (`dpotrf`/`zpotrf`) without a second eigendecomposition.
+
 ## 0.1.4
 
 - Unify linked (`native-lapack`) and optional runtime host-registered BLAS/LAPACK dispatch in `src/blas_lapack.rs` with full LP64 (`int32_t`) and ILP64 (`int64_t`) support across 10 Fortran kernels (`dpotrf`, `dpotrs`, `dtrsv`, `zpotrf`, `dsyevd`, `zheevd`, `dgemm`, `zgemm`, `dgesdd`, `zgesdd`), fail-closed `colmat` fallback, and a panic-safe thread-local parallel scope guard to prevent oversubscription in non-reentrant host BLAS pools.

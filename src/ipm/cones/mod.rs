@@ -213,26 +213,52 @@ fn spectral_shift<T: crate::blas_lapack::DenseScalar>(
     use colmat::{MatMut, MatRef};
     let mut project =
         |u: MatRef<'_, T>, values: &mut dyn Iterator<Item = f64>, par: colmat::Par<'_>| {
-            let mut any_nonzero = false;
+            let mut active: Vec<(usize, f64)> = Vec::new();
             for (j, value) in values.enumerate() {
                 if !value.is_finite() {
                     return false;
                 }
                 let delta = value - value.clamp(bounds.0, bounds.1);
-                any_nonzero |= delta != 0.;
-                for (i, dst) in scratch[j * n..(j + 1) * n].iter_mut().enumerate() {
-                    *dst = T::mul_real_impl(&u[(i, j)], &delta);
+                if delta != 0.0 {
+                    active.push((j, delta));
                 }
             }
-            if any_nonzero {
-                crate::linalg::dense_product(
+            let k = active.len();
+            if k == 0 {
+                output.fill(T::default());
+                return true;
+            }
+            if k * 2 <= n {
+                let (lhs_buf, rhs_rest) = scratch.split_at_mut(k * n);
+                let rhs_buf = &mut rhs_rest[..k * n];
+                for (col, &(j, delta)) in active.iter().enumerate() {
+                    let lhs_col = &mut lhs_buf[col * n..(col + 1) * n];
+                    let rhs_col = &mut rhs_buf[col * n..(col + 1) * n];
+                    for i in 0..n {
+                        let uij = u[(i, j)];
+                        lhs_col[i] = T::mul_real_impl(&uij, &delta);
+                        rhs_col[i] = uij;
+                    }
+                }
+                crate::linalg::hermitian_product(
+                    MatMut::from_column_major_slice_mut(output, n, n),
+                    MatRef::from_column_major_slice(lhs_buf, n, k),
+                    MatRef::from_column_major_slice(rhs_buf, n, k).adjoint(),
+                    par,
+                );
+            } else {
+                scratch.fill(T::default());
+                for &(j, delta) in &active {
+                    for (i, dst) in scratch[j * n..(j + 1) * n].iter_mut().enumerate() {
+                        *dst = T::mul_real_impl(&u[(i, j)], &delta);
+                    }
+                }
+                crate::linalg::hermitian_product(
                     MatMut::from_column_major_slice_mut(output, n, n),
                     MatRef::from_column_major_slice(scratch, n, n),
                     u.adjoint(),
                     par,
                 );
-            } else {
-                output.fill(T::default());
             }
             true
         };
@@ -822,8 +848,14 @@ impl CompositeCone {
                         (tz, ts)
                     }
                     ConeBlock::SecondOrder(c) => c.step_length(dzs, dss, zs, ss, az.min(a_s)),
-                    ConeBlock::RealPsd(c) => c.step_length(dzs, dss, az.min(a_s)),
-                    ConeBlock::HermitianPsd(c) => c.step_length(dzs, dss, az.min(a_s)),
+                    ConeBlock::RealPsd(c) => {
+                        let a = c.joint_step_length(dzs, dss, az.min(a_s));
+                        (a, a)
+                    }
+                    ConeBlock::HermitianPsd(c) => {
+                        let a = c.joint_step_length(dzs, dss, az.min(a_s));
+                        (a, a)
+                    }
                 };
                 (az.min(lz), a_s.min(ls))
             },

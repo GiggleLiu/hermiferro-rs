@@ -210,6 +210,10 @@ fn selected(
     })
 }
 
+pub(crate) fn has_dgemm() -> bool {
+    selected(|t| t.dgemm).is_some()
+}
+
 macro_rules! with_integer {
     ($table:ident, |$i:ident| $body:block) => {
         if $table.int_width == 4 {

@@ -71,6 +71,10 @@ impl PsdBlockDiagonal {
         &self.blocks
     }
 
+    pub(crate) fn factor(&self, index: usize) -> Option<&Matrix> {
+        self.work.get(index).and_then(|w| w.factor.as_ref())
+    }
+
     /// Replace one block from column-major values after validating the entire input.
     pub fn set_block_column_major(&mut self, index: usize, values: &[f64]) -> Result<()> {
         let block = self

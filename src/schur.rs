@@ -2,10 +2,7 @@
 use crate::block_diagonal::PsdBlockDiagonal;
 use crate::linalg::{Matrix, check_symmetric};
 use crate::{BlockPsdEquality, Error, Result};
-use colmat::{
-    Accum, MatMut, MatRef, Par,
-    linalg::matmul::triangular::{BlockStructure, matmul as triangular_matmul},
-};
+use colmat::{MatMut, MatRef};
 
 /// Default allocation guard (512 MiB) shared by dense Schur, QR, and fallback checks.
 pub(crate) const MAX_SCHUR_BYTES: usize = 512 * 1024 * 1024;
@@ -36,11 +33,252 @@ struct ColBucket {
     r: Vec<usize>,
     val: Vec<f64>,
 }
+struct LightBucket {
+    col: usize,
+    rows: Vec<usize>,
+    r: Vec<u16>,
+    val: Vec<f64>,
+}
+struct FastBlockPlan {
+    side: usize,
+    light_rows: Vec<usize>,
+    light_src_offsets: Vec<usize>,
+    light_src_r: Vec<u16>,
+    light_src_c: Vec<u16>,
+    light_src_val: Vec<f64>,
+    light_buckets: Vec<LightBucket>,
+    light_work_prefix: Vec<usize>,
+    heavy_rows: Vec<usize>,
+    heavy_touched_offsets: Vec<usize>,
+    heavy_touched: Vec<u16>,
+    heavy_term_offsets: Vec<usize>,
+    heavy_terms: Vec<(u16, u16, f64)>,
+    heavy_split_light: Vec<usize>,
+    light_target_offsets: Vec<usize>,
+    light_target_idx: Vec<u32>,
+    light_target_val: Vec<f64>,
+    heavy_target_offsets: Vec<usize>,
+    heavy_target_idx: Vec<u32>,
+    heavy_target_val: Vec<f64>,
+    heavy_work_prefix: Vec<usize>,
+}
+impl FastBlockPlan {
+    fn from_block(
+        side: usize,
+        singletons: &[(usize, Entry)],
+        general: &[(usize, Vec<Entry>)],
+    ) -> Option<Self> {
+        let total_rows = singletons.len() + general.len();
+        if side < 16 || total_rows < 32 || side > 65535 {
+            return None;
+        }
+        // Partition rows into column-bucketed F1 (`light`) vs matrix-space F2
+        // (`heavy`) by greedily adding the sparsest rows to `light` while their
+        // marginal indirect F1 pair cost stays below the dense F2 upper-triangle cost.
+        let mut all_rows: Vec<(usize, Vec<Entry>, usize)> = Vec::with_capacity(total_rows);
+        let mut seen = vec![false; side];
+        let mut distinct_count = |entries: &[Entry]| -> usize {
+            let mut mr = 0usize;
+            for e in entries {
+                if !seen[e.row] {
+                    seen[e.row] = true;
+                    mr += 1;
+                }
+                if !seen[e.col] {
+                    seen[e.col] = true;
+                    mr += 1;
+                }
+            }
+            for e in entries {
+                seen[e.row] = false;
+                seen[e.col] = false;
+            }
+            mr
+        };
+        for (idx, e) in singletons {
+            let entries = vec![e.clone()];
+            let mr = distinct_count(&entries);
+            all_rows.push((*idx, entries, mr));
+        }
+        for (idx, entries) in general {
+            let mr = distinct_count(entries);
+            all_rows.push((*idx, entries.clone(), mr));
+        }
+        all_rows.sort_unstable_by_key(|(row_id, entries, mr)| (entries.len(), *mr, *row_id));
+
+        let tri = side * (side + 1) / 2;
+        // One indirect F1 pair (bucket lookup + gather/scatter) costs ~16x one
+        // contiguous SIMD/BLAS FMA in the batched F2 upper-triangle contraction.
+        const F1_TO_F2_RATIO: usize = 16;
+        let mut light: Vec<(usize, Vec<Entry>)> = Vec::new();
+        let mut heavy: Vec<(usize, Vec<Entry>)> = Vec::new();
+        let mut light_nnz = 0usize;
+        for (row_id, entries, mr) in all_rows {
+            let k = entries.len();
+            let f1_marginal = F1_TO_F2_RATIO
+                .saturating_mul(k)
+                .saturating_mul(light_nnz.saturating_add(k));
+            let f2_cost = tri.saturating_mul(mr);
+            if f1_marginal <= f2_cost {
+                light_nnz += k;
+                light.push((row_id, entries));
+            } else {
+                heavy.push((row_id, entries));
+            }
+        }
+        light.sort_unstable_by_key(|(r, _)| *r);
+        heavy.sort_unstable_by_key(|(r, _)| *r);
+
+        // Build LightPlan (column-bucketed F1 for light x light).
+        let n_light = light.len();
+        let mut light_rows = Vec::with_capacity(n_light);
+        let mut light_src_offsets = Vec::with_capacity(n_light + 1);
+        let mut light_src_r = Vec::new();
+        let mut light_src_c = Vec::new();
+        let mut light_src_val = Vec::new();
+        let mut bucket_map: Vec<(Vec<usize>, Vec<u16>, Vec<f64>)> = (0..side)
+            .map(|_| (Vec::new(), Vec::new(), Vec::new()))
+            .collect();
+        let mut light_target_offsets = Vec::with_capacity(n_light + 1);
+        let mut light_target_idx = Vec::new();
+        let mut light_target_val = Vec::new();
+        light_src_offsets.push(0);
+        light_target_offsets.push(0);
+        for (row_id, entries) in &light {
+            light_rows.push(*row_id);
+            for e in entries {
+                let diag = e.row == e.col;
+                light_src_r.push(e.row as u16);
+                light_src_c.push(e.col as u16);
+                light_src_val.push(if diag { e.value } else { 2.0 * e.value });
+                let b = &mut bucket_map[e.col];
+                b.0.push(*row_id);
+                b.1.push(e.row as u16);
+                b.2.push(if diag { 0.5 * e.value } else { e.value });
+                light_target_idx.push((e.row + e.col * side) as u32);
+                light_target_val.push(if diag { e.value } else { 2.0 * e.value });
+            }
+            light_src_offsets.push(light_src_r.len());
+            light_target_offsets.push(light_target_idx.len());
+        }
+        let light_buckets: Vec<LightBucket> = bucket_map
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (rs, _, _))| !rs.is_empty())
+            .map(|(col, (rows, r, val))| LightBucket { col, rows, r, val })
+            .collect();
+        let total_light_nnz = light_src_r.len();
+        let mut rem_light = total_light_nnz;
+        let mut light_work_prefix = Vec::with_capacity(n_light + 1);
+        light_work_prefix.push(0);
+        let mut light_acc = 0usize;
+        for q in 0..n_light {
+            let k = light_src_offsets[q + 1] - light_src_offsets[q];
+            light_acc = light_acc.saturating_add(k.saturating_mul(rem_light));
+            light_work_prefix.push(light_acc);
+            rem_light -= k;
+        }
+
+        // Build HeavyPlan (matrix-space F2 for heavy x (heavy + light)).
+        let n_heavy = heavy.len();
+        let mut heavy_rows = Vec::with_capacity(n_heavy);
+        let mut heavy_touched_offsets = Vec::with_capacity(n_heavy + 1);
+        let mut heavy_touched = Vec::new();
+        let mut heavy_term_offsets = Vec::with_capacity(n_heavy + 1);
+        let mut heavy_terms = Vec::new();
+        let mut heavy_split_light = Vec::with_capacity(n_heavy);
+        let mut heavy_target_offsets = Vec::with_capacity(n_heavy + 1);
+        let mut heavy_target_idx = Vec::new();
+        let mut heavy_target_val = Vec::new();
+        heavy_touched_offsets.push(0);
+        heavy_term_offsets.push(0);
+        heavy_target_offsets.push(0);
+
+        let mut slot = vec![usize::MAX; side];
+        let mut scratch_touched: Vec<usize> = Vec::with_capacity(side);
+        let mut row_terms: Vec<(u16, u16, f64)> = Vec::new();
+        for (row_id, entries) in &heavy {
+            heavy_rows.push(*row_id);
+            heavy_split_light.push(light_rows.partition_point(|&r| r < *row_id));
+            scratch_touched.clear();
+            row_terms.clear();
+            for e in entries {
+                let diag = e.row == e.col;
+                heavy_target_idx.push((e.row + e.col * side) as u32);
+                heavy_target_val.push(if diag { e.value } else { 2.0 * e.value });
+                if slot[e.row] == usize::MAX {
+                    slot[e.row] = scratch_touched.len();
+                    scratch_touched.push(e.row);
+                }
+                if slot[e.col] == usize::MAX {
+                    slot[e.col] = scratch_touched.len();
+                    scratch_touched.push(e.col);
+                }
+                row_terms.push((slot[e.row] as u16, e.col as u16, e.value));
+                if !diag {
+                    row_terms.push((slot[e.col] as u16, e.row as u16, e.value));
+                }
+            }
+            for &idx in &scratch_touched {
+                slot[idx] = usize::MAX;
+                heavy_touched.push(idx as u16);
+            }
+            row_terms.sort_unstable_by_key(|&(lr, col, _)| (lr, col));
+            heavy_terms.extend_from_slice(&row_terms);
+            heavy_touched_offsets.push(heavy_touched.len());
+            heavy_term_offsets.push(heavy_terms.len());
+            heavy_target_offsets.push(heavy_target_idx.len());
+        }
+
+        let tri = side * (side + 1) / 2;
+        let total_heavy_nnz = heavy_target_idx.len();
+        let mut rem_heavy = total_heavy_nnz;
+        let mut heavy_work_prefix = Vec::with_capacity(n_heavy + 1);
+        heavy_work_prefix.push(0);
+        let mut heavy_acc = 0usize;
+        for p in 0..n_heavy {
+            let mr = heavy_touched_offsets[p + 1] - heavy_touched_offsets[p];
+            let dot_nnz = total_light_nnz + rem_heavy;
+            // Weight indirect dot reads ~4x relative to contiguous SIMD FMAs.
+            let cost = mr
+                .saturating_mul(tri)
+                .saturating_add(dot_nnz.saturating_mul(4));
+            heavy_acc = heavy_acc.saturating_add(cost);
+            heavy_work_prefix.push(heavy_acc);
+            rem_heavy -= heavy_target_offsets[p + 1] - heavy_target_offsets[p];
+        }
+
+        Some(Self {
+            side,
+            light_rows,
+            light_src_offsets,
+            light_src_r,
+            light_src_c,
+            light_src_val,
+            light_buckets,
+            light_work_prefix,
+            heavy_rows,
+            heavy_touched_offsets,
+            heavy_touched,
+            heavy_term_offsets,
+            heavy_terms,
+            heavy_split_light,
+            light_target_offsets,
+            light_target_idx,
+            light_target_val,
+            heavy_target_offsets,
+            heavy_target_idx,
+            heavy_target_val,
+            heavy_work_prefix,
+        })
+    }
+}
 struct Block {
     side: usize,
     rows: Vec<(usize, Vec<Entry>)>,
     singletons: Vec<(usize, Entry)>,
     sing_buckets: Vec<ColBucket>,
+    fast_plan: Option<FastBlockPlan>,
 }
 pub struct SparseSchur {
     m: usize,
@@ -116,11 +354,13 @@ impl SparseSchur {
                         .filter(|(_, (rs, _, _))| !rs.is_empty())
                         .map(|(col, (rows, r, val))| ColBucket { col, rows, r, val })
                         .collect();
+                    let fast_plan = FastBlockPlan::from_block(side, &singletons, &general);
                     Block {
                         side,
                         rows: general,
                         singletons,
                         sing_buckets,
+                        fast_plan,
                     }
                 })
                 .collect(),
@@ -229,57 +469,12 @@ impl SparseSchur {
             });
         }
         for (block, &w) in self.blocks.iter().zip(blocks) {
+            if let Some(plan) = &block.fast_plan {
+                accumulate_fast_plan(plan, w, out, workers);
+                continue;
+            }
             let n_sing = block.singletons.len();
-            if workers > 1 && n_sing >= 128 {
-                let mut rem = out.as_mut();
-                let mut offset = 0usize;
-                let mut cols: Vec<&mut [f64]> = Vec::with_capacity(n_sing);
-                for (j, _) in &block.singletons {
-                    let (_, right) = rem.split_at_col_mut(*j - offset);
-                    let (col, rest) = right.split_at_col_mut(1);
-                    cols.push(
-                        col.col_mut(0)
-                            .try_as_col_major_mut()
-                            .unwrap()
-                            .as_slice_mut(),
-                    );
-                    rem = rest;
-                    offset = *j + 1;
-                }
-                let singletons = &block.singletons;
-                let buckets = &block.sing_buckets;
-                let chunk_size = n_sing.div_ceil(workers);
-                std::thread::scope(|scope| {
-                    let mut start_q = 0usize;
-                    for col_chunk in cols.chunks_mut(chunk_size) {
-                        let chunk_start = start_q;
-                        start_q += col_chunk.len();
-                        scope.spawn(move || {
-                            let _scope = crate::parallel::enter_parallel_scope();
-                            if col_chunk.is_empty() {
-                                return;
-                            }
-                            let first_j = singletons[chunk_start].0;
-                            let mut cursors: Vec<usize> = buckets
-                                .iter()
-                                .map(|b| b.rows.partition_point(|&i| i < first_j))
-                                .collect();
-                            for (local, col_slice) in col_chunk.iter_mut().enumerate() {
-                                let q = chunk_start + local;
-                                let (j, b) = &singletons[q];
-                                accumulate_singleton_col(
-                                    *j,
-                                    b,
-                                    w,
-                                    buckets,
-                                    &mut cursors,
-                                    col_slice,
-                                );
-                            }
-                        });
-                    }
-                });
-            } else if n_sing >= 32 {
+            if n_sing >= 32 {
                 let buckets = &block.sing_buckets;
                 let mut cursors = vec![0usize; buckets.len()];
                 for (j, b) in &block.singletons {
@@ -300,14 +495,10 @@ impl SparseSchur {
                     }
                 }
             }
-            if !block.rows.is_empty() && block.side >= 16 && (n_sing + block.rows.len()) >= 32 {
-                accumulate_general_via_gemm(block, w, out, workers);
-            } else {
-                general_pairs(block, w, 0..self.m, |i, j, v| {
-                    out[(i, j)] += v;
-                    Ok(())
-                })?;
-            }
+            general_pairs(block, w, 0..self.m, |i, j, v| {
+                out[(i, j)] += v;
+                Ok(())
+            })?;
         }
         for j in 0..self.m {
             crate::finite(&out.col_as_slice(j)[j..], "Schur contraction")?;
@@ -467,6 +658,606 @@ impl SparseSchur {
     }
 }
 
+fn split_by_work(prefix: &[usize], workers: usize) -> Vec<std::ops::Range<usize>> {
+    let n = prefix.len().saturating_sub(1);
+    if n == 0 {
+        return Vec::new();
+    }
+    let total = prefix[n];
+    if workers <= 1 || total == 0 {
+        return std::iter::once(0..n).collect();
+    }
+    let mut ranges = Vec::with_capacity(workers);
+    let mut start = 0;
+    for w in 0..workers {
+        if start >= n {
+            break;
+        }
+        let end = if w + 1 == workers {
+            n
+        } else {
+            let target = total.saturating_mul(w + 1) / workers;
+            let pos = prefix[start..=n].partition_point(|&v| v < target) + start;
+            pos.clamp(start + 1, n)
+        };
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+fn split_disjoint_cols<'a>(out: &'a mut Matrix, row_ids: &[usize]) -> Vec<&'a mut [f64]> {
+    let mut rem = out.as_mut();
+    let mut offset = 0usize;
+    let mut cols = Vec::with_capacity(row_ids.len());
+    for &j in row_ids {
+        let (_, right) = rem.split_at_col_mut(j - offset);
+        let (col, rest) = right.split_at_col_mut(1);
+        cols.push(
+            col.col_mut(0)
+                .try_as_col_major_mut()
+                .unwrap()
+                .as_slice_mut(),
+        );
+        rem = rest;
+        offset = j + 1;
+    }
+    cols
+}
+
+fn accumulate_fast_plan(plan: &FastBlockPlan, w: &Matrix, out: &mut Matrix, workers: usize) {
+    // 1. Light x Light via unified column-bucketed F1 (zero scatter).
+    let n_light = plan.light_rows.len();
+    let total_light_pairs = *plan.light_work_prefix.last().unwrap_or(&0);
+    if n_light > 0 {
+        if workers > 1 && total_light_pairs >= 200_000 {
+            let ranges = split_by_work(&plan.light_work_prefix, workers);
+            let mut cols = split_disjoint_cols(out, &plan.light_rows);
+            let mut col_rest = cols.as_mut_slice();
+            std::thread::scope(|scope| {
+                for range in ranges {
+                    let len = range.len();
+                    let (chunk, rest) = col_rest.split_at_mut(len);
+                    col_rest = rest;
+                    scope.spawn(move || {
+                        let _scope = crate::parallel::enter_parallel_scope();
+                        accumulate_light_range(plan, w, range, chunk);
+                    });
+                }
+            });
+        } else {
+            let mut cursors = vec![0usize; plan.light_buckets.len()];
+            for (q, &j) in plan.light_rows.iter().enumerate() {
+                let col_slice = out.col_as_slice_mut(j);
+                accumulate_light_row(plan, w, q, j, &mut cursors, col_slice);
+            }
+        }
+    }
+
+    // 2. Heavy x (Heavy + Light) via precomputed matrix-space F2.
+    let n_heavy = plan.heavy_rows.len();
+    if n_heavy == 0 {
+        return;
+    }
+    let total_heavy_work = *plan.heavy_work_prefix.last().unwrap_or(&0);
+    if workers <= 1 || n_heavy < 4 || total_heavy_work < 300_000 {
+        accumulate_heavy_serial(plan, w, out);
+        return;
+    }
+    let ranges = split_by_work(&plan.heavy_work_prefix, workers);
+    let upper_updates: Vec<(std::ops::Range<usize>, Vec<f64>)> = {
+        let mut cols = split_disjoint_cols(out, &plan.heavy_rows);
+        let mut col_rest = cols.as_mut_slice();
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let len = range.len();
+                let (chunk, rest) = col_rest.split_at_mut(len);
+                col_rest = rest;
+                jobs.push((
+                    range.clone(),
+                    scope.spawn(move || {
+                        let _scope = crate::parallel::enter_parallel_scope();
+                        accumulate_heavy_range(plan, w, range, chunk)
+                    }),
+                ));
+            }
+            jobs.into_iter()
+                .map(|(range, job)| (range, job.join().unwrap()))
+                .collect()
+        })
+    };
+    // Scatter ONLY light_rows[l] < heavy_rows[p] (small subset).
+    for (range, buf) in upper_updates {
+        let mut cursor = 0usize;
+        for p in range {
+            let j = plan.heavy_rows[p];
+            let split = plan.heavy_split_light[p];
+            let vals = &buf[cursor..cursor + split];
+            cursor += split;
+            for (&i, &v) in plan.light_rows[..split].iter().zip(vals) {
+                out.col_as_slice_mut(i)[j] += v;
+            }
+        }
+    }
+}
+
+fn accumulate_light_range(
+    plan: &FastBlockPlan,
+    w: &Matrix,
+    range: std::ops::Range<usize>,
+    cols: &mut [&mut [f64]],
+) {
+    if cols.is_empty() {
+        return;
+    }
+    let first_j = plan.light_rows[range.start];
+    let mut cursors: Vec<usize> = plan
+        .light_buckets
+        .iter()
+        .map(|b| b.rows.partition_point(|&i| i < first_j))
+        .collect();
+    for (local, col_slice) in cols.iter_mut().enumerate() {
+        let q = range.start + local;
+        let j = plan.light_rows[q];
+        accumulate_light_row(plan, w, q, j, &mut cursors, col_slice);
+    }
+}
+
+#[inline]
+fn accumulate_light_row(
+    plan: &FastBlockPlan,
+    w: &Matrix,
+    q: usize,
+    j: usize,
+    cursors: &mut [usize],
+    col_slice: &mut [f64],
+) {
+    let s0 = plan.light_src_offsets[q];
+    let s1 = plan.light_src_offsets[q + 1];
+    // Advance bucket cursors once for all source entries in row q.
+    for (bkt, cursor) in plan.light_buckets.iter().zip(cursors.iter_mut()) {
+        let mut start = *cursor;
+        while start < bkt.rows.len() && bkt.rows[start] < j {
+            start += 1;
+        }
+        *cursor = start;
+    }
+    for s in s0..s1 {
+        let br = plan.light_src_r[s] as usize;
+        let bc = plan.light_src_c[s] as usize;
+        let sval = plan.light_src_val[s];
+        let w_br = w.col_as_slice(br);
+        if br == bc {
+            let two_sval = 2.0 * sval;
+            for (bkt, &start) in plan.light_buckets.iter().zip(cursors.iter()) {
+                if start == bkt.rows.len() {
+                    continue;
+                }
+                let coeff = two_sval * w_br[bkt.col];
+                let rows = &bkt.rows[start..];
+                let rs = &bkt.r[start..];
+                let vals = &bkt.val[start..];
+                for ((&i, &r), &val) in rows.iter().zip(rs).zip(vals) {
+                    col_slice[i] += (val * coeff) * w_br[r as usize];
+                }
+            }
+        } else {
+            let w_bc = w.col_as_slice(bc);
+            for (bkt, &start) in plan.light_buckets.iter().zip(cursors.iter()) {
+                if start == bkt.rows.len() {
+                    continue;
+                }
+                let c1 = sval * w_bc[bkt.col];
+                let c2 = sval * w_br[bkt.col];
+                let rows = &bkt.rows[start..];
+                let rs = &bkt.r[start..];
+                let vals = &bkt.val[start..];
+                for ((&i, &r), &val) in rows.iter().zip(rs).zip(vals) {
+                    let ru = r as usize;
+                    col_slice[i] += val * (c1 * w_br[ru] + c2 * w_bc[ru]);
+                }
+            }
+        }
+    }
+}
+
+fn fill_heavy_m_buf(
+    plan: &FastBlockPlan,
+    w: &Matrix,
+    p: usize,
+    u_buf: &mut Vec<f64>,
+    vt_buf: &mut Vec<f64>,
+    m_buf: &mut [f64],
+) {
+    let side = plan.side;
+    let touched =
+        &plan.heavy_touched[plan.heavy_touched_offsets[p]..plan.heavy_touched_offsets[p + 1]];
+    let mr = touched.len();
+    vt_buf.resize(mr * side, 0.0);
+    vt_buf[..mr * side].fill(0.0);
+    let terms = &plan.heavy_terms[plan.heavy_term_offsets[p]..plan.heavy_term_offsets[p + 1]];
+    for &(lr, col, val) in terms {
+        let w_c = w.col_as_slice(col as usize);
+        let vt_r = &mut vt_buf[lr as usize * side..(lr as usize + 1) * side];
+        for (dst, &src) in vt_r.iter_mut().zip(w_c) {
+            *dst += val * src;
+        }
+    }
+    if side >= 32 && mr >= 4 && crate::blas_lapack::has_dgemm() {
+        u_buf.resize(side * mr, 0.0);
+        for (local, &idx) in touched.iter().enumerate() {
+            u_buf[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(idx as usize));
+        }
+        if crate::blas_lapack::try_gemm(
+            MatMut::from_column_major_slice_mut(m_buf, side, side),
+            MatRef::from_column_major_slice(&u_buf[..side * mr], side, mr),
+            MatRef::from_row_major_slice(&vt_buf[..mr * side], mr, side),
+        ) {
+            return;
+        }
+    }
+    upper_tri_direct_4col(side, touched, w, &vt_buf[..mr * side], m_buf);
+}
+
+#[inline]
+fn dot_csr_row(m_buf: &[f64], idxs: &[u32], vals: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for (&idx, &val) in idxs.iter().zip(vals) {
+        sum += val * m_buf[idx as usize];
+    }
+    sum
+}
+
+#[inline]
+fn dot_csr_row4(
+    m0: &[f64],
+    m1: &[f64],
+    m2: &[f64],
+    m3: &[f64],
+    idxs: &[u32],
+    vals: &[f64],
+) -> [f64; 4] {
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0, 0.0, 0.0, 0.0);
+    for (&idx, &val) in idxs.iter().zip(vals) {
+        let k = idx as usize;
+        a0 += val * m0[k];
+        a1 += val * m1[k];
+        a2 += val * m2[k];
+        a3 += val * m3[k];
+    }
+    [a0, a1, a2, a3]
+}
+
+fn accumulate_heavy_serial(plan: &FastBlockPlan, w: &Matrix, out: &mut Matrix) {
+    let side = plan.side;
+    let n_heavy = plan.heavy_rows.len();
+    let n_light = plan.light_rows.len();
+    let mut u_buf = Vec::new();
+    let mut vt_buf = Vec::new();
+    let batch4 = side <= 512 && n_heavy >= 4;
+    let area = side * side;
+    let mut m_bufs = vec![0.0; if batch4 { 4 * area } else { area }];
+
+    let mut p0 = 0;
+    if batch4 {
+        while p0 + 4 <= n_heavy {
+            for lane in 0..4 {
+                fill_heavy_m_buf(
+                    plan,
+                    w,
+                    p0 + lane,
+                    &mut u_buf,
+                    &mut vt_buf,
+                    &mut m_bufs[lane * area..(lane + 1) * area],
+                );
+            }
+            let (m0, rest) = m_bufs.split_at(area);
+            let (m1, rest) = rest.split_at(area);
+            let (m2, m3) = rest.split_at(area);
+            let js = [
+                plan.heavy_rows[p0],
+                plan.heavy_rows[p0 + 1],
+                plan.heavy_rows[p0 + 2],
+                plan.heavy_rows[p0 + 3],
+            ];
+            let splits = [
+                plan.heavy_split_light[p0],
+                plan.heavy_split_light[p0 + 1],
+                plan.heavy_split_light[p0 + 2],
+                plan.heavy_split_light[p0 + 3],
+            ];
+            for (l, &i) in plan.light_rows.iter().enumerate() {
+                let a = plan.light_target_offsets[l];
+                let b = plan.light_target_offsets[l + 1];
+                let acc = dot_csr_row4(
+                    m0,
+                    m1,
+                    m2,
+                    m3,
+                    &plan.light_target_idx[a..b],
+                    &plan.light_target_val[a..b],
+                );
+                for lane in 0..4 {
+                    if l < splits[lane] {
+                        out.col_as_slice_mut(i)[js[lane]] += acc[lane];
+                    } else {
+                        out.col_as_slice_mut(js[lane])[i] += acc[lane];
+                    }
+                }
+            }
+            for q in p0..n_heavy {
+                let a = plan.heavy_target_offsets[q];
+                let b = plan.heavy_target_offsets[q + 1];
+                let acc = dot_csr_row4(
+                    m0,
+                    m1,
+                    m2,
+                    m3,
+                    &plan.heavy_target_idx[a..b],
+                    &plan.heavy_target_val[a..b],
+                );
+                let qi = plan.heavy_rows[q];
+                let max_lane = 4.min(q - p0 + 1);
+                for lane in 0..max_lane {
+                    out.col_as_slice_mut(js[lane])[qi] += acc[lane];
+                }
+            }
+            p0 += 4;
+        }
+    }
+    let m_buf = &mut m_bufs[..area];
+    for p in p0..n_heavy {
+        fill_heavy_m_buf(plan, w, p, &mut u_buf, &mut vt_buf, m_buf);
+        let j = plan.heavy_rows[p];
+        let split = plan.heavy_split_light[p];
+        for l in 0..split {
+            let a = plan.light_target_offsets[l];
+            let b = plan.light_target_offsets[l + 1];
+            let v = dot_csr_row(
+                m_buf,
+                &plan.light_target_idx[a..b],
+                &plan.light_target_val[a..b],
+            );
+            out.col_as_slice_mut(plan.light_rows[l])[j] += v;
+        }
+        let col_j = out.col_as_slice_mut(j);
+        for l in split..n_light {
+            let a = plan.light_target_offsets[l];
+            let b = plan.light_target_offsets[l + 1];
+            col_j[plan.light_rows[l]] += dot_csr_row(
+                m_buf,
+                &plan.light_target_idx[a..b],
+                &plan.light_target_val[a..b],
+            );
+        }
+        for q in p..n_heavy {
+            let a = plan.heavy_target_offsets[q];
+            let b = plan.heavy_target_offsets[q + 1];
+            col_j[plan.heavy_rows[q]] += dot_csr_row(
+                m_buf,
+                &plan.heavy_target_idx[a..b],
+                &plan.heavy_target_val[a..b],
+            );
+        }
+    }
+}
+
+fn accumulate_heavy_range(
+    plan: &FastBlockPlan,
+    w: &Matrix,
+    range: std::ops::Range<usize>,
+    cols: &mut [&mut [f64]],
+) -> Vec<f64> {
+    let side = plan.side;
+    let n_heavy = plan.heavy_rows.len();
+    let n_light = plan.light_rows.len();
+    let mut u_buf = Vec::new();
+    let mut vt_buf = Vec::new();
+    let area = side * side;
+    let batch4 = side <= 512 && range.len() >= 4;
+    let mut m_bufs = vec![0.0; if batch4 { 4 * area } else { area }];
+    let upper_len: usize = range.clone().map(|p| plan.heavy_split_light[p]).sum();
+    let mut upper_vals = Vec::with_capacity(upper_len);
+
+    let mut local = 0usize;
+    if batch4 {
+        let mut lane_upper: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::new());
+        while local + 4 <= cols.len() {
+            let p0 = range.start + local;
+            for lane in 0..4 {
+                lane_upper[lane].clear();
+                fill_heavy_m_buf(
+                    plan,
+                    w,
+                    p0 + lane,
+                    &mut u_buf,
+                    &mut vt_buf,
+                    &mut m_bufs[lane * area..(lane + 1) * area],
+                );
+            }
+            let (m0, rest) = m_bufs.split_at(area);
+            let (m1, rest) = rest.split_at(area);
+            let (m2, m3) = rest.split_at(area);
+            let splits = [
+                plan.heavy_split_light[p0],
+                plan.heavy_split_light[p0 + 1],
+                plan.heavy_split_light[p0 + 2],
+                plan.heavy_split_light[p0 + 3],
+            ];
+            let col_batch = &mut cols[local..local + 4];
+            for (l, &i) in plan.light_rows.iter().enumerate() {
+                let a = plan.light_target_offsets[l];
+                let b = plan.light_target_offsets[l + 1];
+                let acc = dot_csr_row4(
+                    m0,
+                    m1,
+                    m2,
+                    m3,
+                    &plan.light_target_idx[a..b],
+                    &plan.light_target_val[a..b],
+                );
+                for lane in 0..4 {
+                    if l < splits[lane] {
+                        lane_upper[lane].push(acc[lane]);
+                    } else {
+                        col_batch[lane][i] += acc[lane];
+                    }
+                }
+            }
+            for buf in &lane_upper {
+                upper_vals.extend_from_slice(buf);
+            }
+            for q in p0..n_heavy {
+                let a = plan.heavy_target_offsets[q];
+                let b = plan.heavy_target_offsets[q + 1];
+                let acc = dot_csr_row4(
+                    m0,
+                    m1,
+                    m2,
+                    m3,
+                    &plan.heavy_target_idx[a..b],
+                    &plan.heavy_target_val[a..b],
+                );
+                let qi = plan.heavy_rows[q];
+                let max_lane = 4.min(q - p0 + 1);
+                for lane in 0..max_lane {
+                    col_batch[lane][qi] += acc[lane];
+                }
+            }
+            local += 4;
+        }
+    }
+    let m_buf = &mut m_bufs[..area];
+    for (off, col_j) in cols[local..].iter_mut().enumerate() {
+        let p = range.start + local + off;
+        fill_heavy_m_buf(plan, w, p, &mut u_buf, &mut vt_buf, m_buf);
+        let split = plan.heavy_split_light[p];
+        for l in 0..split {
+            let a = plan.light_target_offsets[l];
+            let b = plan.light_target_offsets[l + 1];
+            upper_vals.push(dot_csr_row(
+                m_buf,
+                &plan.light_target_idx[a..b],
+                &plan.light_target_val[a..b],
+            ));
+        }
+        for l in split..n_light {
+            let a = plan.light_target_offsets[l];
+            let b = plan.light_target_offsets[l + 1];
+            col_j[plan.light_rows[l]] += dot_csr_row(
+                m_buf,
+                &plan.light_target_idx[a..b],
+                &plan.light_target_val[a..b],
+            );
+        }
+        for q in p..n_heavy {
+            let a = plan.heavy_target_offsets[q];
+            let b = plan.heavy_target_offsets[q + 1];
+            col_j[plan.heavy_rows[q]] += dot_csr_row(
+                m_buf,
+                &plan.heavy_target_idx[a..b],
+                &plan.heavy_target_val[a..b],
+            );
+        }
+    }
+    upper_vals
+}
+
+fn upper_tri_direct_4col(side: usize, touched: &[u16], w: &Matrix, vt: &[f64], m: &mut [f64]) {
+    let mr = touched.len();
+    if mr == 0 {
+        for j in 0..side {
+            m[j * side..j * side + j + 1].fill(0.0);
+        }
+        return;
+    }
+    let mut j0 = 0;
+    while j0 + 4 <= side {
+        let len = j0 + 1;
+        let (m0, rest) = m[j0 * side..].split_at_mut(side);
+        let (m1, rest) = rest.split_at_mut(side);
+        let (m2, rest) = rest.split_at_mut(side);
+        let m3 = &mut rest[..side];
+        let (m0, m1, m2, m3) = (
+            &mut m0[..len],
+            &mut m1[..len],
+            &mut m2[..len],
+            &mut m3[..len],
+        );
+        {
+            let u0 = &w.col_as_slice(touched[0] as usize)[..len];
+            let (v0, v1, v2, v3) = (vt[j0], vt[j0 + 1], vt[j0 + 2], vt[j0 + 3]);
+            for i in 0..len {
+                let ui = u0[i];
+                m0[i] = ui * v0;
+                m1[i] = ui * v1;
+                m2[i] = ui * v2;
+                m3[i] = ui * v3;
+            }
+        }
+        let mut t = 1;
+        while t + 1 < mr {
+            let u0 = &w.col_as_slice(touched[t] as usize)[..len];
+            let u1 = &w.col_as_slice(touched[t + 1] as usize)[..len];
+            let vt0 = &vt[t * side + j0..t * side + j0 + 4];
+            let vt1 = &vt[(t + 1) * side + j0..(t + 1) * side + j0 + 4];
+            let (a0, a1, a2, a3) = (vt0[0], vt0[1], vt0[2], vt0[3]);
+            let (b0, b1, b2, b3) = (vt1[0], vt1[1], vt1[2], vt1[3]);
+            for i in 0..len {
+                let x = u0[i];
+                let y = u1[i];
+                m0[i] += x * a0 + y * b0;
+                m1[i] += x * a1 + y * b1;
+                m2[i] += x * a2 + y * b2;
+                m3[i] += x * a3 + y * b3;
+            }
+            t += 2;
+        }
+        if t < mr {
+            let u0 = &w.col_as_slice(touched[t] as usize)[..len];
+            let vt0 = &vt[t * side + j0..t * side + j0 + 4];
+            let (a0, a1, a2, a3) = (vt0[0], vt0[1], vt0[2], vt0[3]);
+            for i in 0..len {
+                let x = u0[i];
+                m0[i] += x * a0;
+                m1[i] += x * a1;
+                m2[i] += x * a2;
+                m3[i] += x * a3;
+            }
+        }
+        for dj in 1..4 {
+            let j = j0 + dj;
+            let col = &mut m[j * side..j * side + j + 1];
+            for (off, dst) in col[j0 + 1..=j].iter_mut().enumerate() {
+                let i = j0 + 1 + off;
+                let mut acc = 0.0;
+                for (t, &idx) in touched.iter().enumerate() {
+                    acc += w.col_as_slice(idx as usize)[i] * vt[t * side + j];
+                }
+                *dst = acc;
+            }
+        }
+        j0 += 4;
+    }
+    for j in j0..side {
+        let len = j + 1;
+        let col = &mut m[j * side..j * side + len];
+        let u0 = &w.col_as_slice(touched[0] as usize)[..len];
+        let v0 = vt[j];
+        for i in 0..len {
+            col[i] = u0[i] * v0;
+        }
+        for (t, &idx) in touched.iter().enumerate().skip(1) {
+            let ut = &w.col_as_slice(idx as usize)[..len];
+            let vt_j = vt[t * side + j];
+            for i in 0..len {
+                col[i] += ut[i] * vt_j;
+            }
+        }
+    }
+}
+
 fn accumulate_singleton_col(
     j: usize,
     b: &Entry,
@@ -553,152 +1344,6 @@ fn general_pairs(
         }
     }
     Ok(())
-}
-
-fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix, workers: usize) {
-    let rows = block.rows.len();
-    let scatter = |out: &mut Matrix, p: usize, values: &[f64]| {
-        let j = block.rows[p].0;
-        let (singleton, general) = values.split_at(block.singletons.len());
-        for (&value, &(i, _)) in singleton.iter().zip(&block.singletons) {
-            out[(i.max(j), i.min(j))] += value;
-        }
-        let column = out.col_as_slice_mut(j);
-        for (&value, &(i, _)) in general.iter().zip(&block.rows[p..]) {
-            column[i] += value;
-        }
-    };
-    let width = rows + block.singletons.len();
-    if workers <= 1 || rows < 4 {
-        general_contractions(block, w, 0..rows, |p, values| scatter(out, p, values));
-        return;
-    }
-    // General rows can update the same singleton column. Compute batches
-    // independently, then scatter in row order with bounded extra storage.
-    let mut start = 0;
-    while start < rows {
-        let mut end = start + 1;
-        let mut entries = width - start;
-        while end < rows && entries + (width - end) <= 512 * 1024 {
-            entries += width - end;
-            end += 1;
-        }
-        let chunk = (end - start).div_ceil(workers);
-        std::thread::scope(|scope| {
-            let mut jobs = Vec::new();
-            for first in (start..end).step_by(chunk) {
-                let last = end.min(first + chunk);
-                jobs.push((
-                    first..last,
-                    scope.spawn(move || {
-                        let _scope = crate::parallel::enter_parallel_scope();
-                        let mut values = Vec::with_capacity((first..last).map(|p| width - p).sum());
-                        general_contractions(block, w, first..last, |_, row| {
-                            values.extend_from_slice(row)
-                        });
-                        values
-                    }),
-                ));
-            }
-            for (range, job) in jobs {
-                let values = job.join().unwrap();
-                let mut rest = values.as_slice();
-                for p in range {
-                    let (row, tail) = rest.split_at(width - p);
-                    scatter(out, p, row);
-                    rest = tail;
-                }
-            }
-        });
-        start = end;
-    }
-}
-
-fn general_contractions(
-    block: &Block,
-    w: &Matrix,
-    range: std::ops::Range<usize>,
-    mut emit: impl FnMut(usize, &[f64]),
-) {
-    let side = block.side;
-    let mut slot = vec![usize::MAX; side];
-    let mut touched = Vec::with_capacity(side);
-    let mut u_buf = Vec::new();
-    let mut vt_buf = Vec::new();
-    let mut m_buf = vec![0.0; side * side];
-
-    let mut values = Vec::with_capacity(block.rows.len() + block.singletons.len());
-    for p in range {
-        values.clear();
-        let entries = &block.rows[p].1;
-
-        for e in entries {
-            if slot[e.row] == usize::MAX {
-                slot[e.row] = touched.len();
-                touched.push(e.row);
-            }
-            if slot[e.col] == usize::MAX {
-                slot[e.col] = touched.len();
-                touched.push(e.col);
-            }
-        }
-        let mr = touched.len();
-        u_buf.resize(side * mr, 0.0);
-        vt_buf.resize(mr * side, 0.0);
-        vt_buf[..mr * side].fill(0.0);
-        for (local, &idx) in touched.iter().enumerate() {
-            u_buf[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(idx));
-        }
-        for e in entries {
-            let lr = slot[e.row];
-            let w_c = w.col_as_slice(e.col);
-            let vt_r = &mut vt_buf[lr * side..(lr + 1) * side];
-            for (dst, &src) in vt_r.iter_mut().zip(w_c) {
-                *dst += e.value * src;
-            }
-            if e.row != e.col {
-                let lc = slot[e.col];
-                let w_r = w.col_as_slice(e.row);
-                let vt_c = &mut vt_buf[lc * side..(lc + 1) * side];
-                for (dst, &src) in vt_c.iter_mut().zip(w_r) {
-                    *dst += e.value * src;
-                }
-            }
-        }
-        for &idx in &touched {
-            slot[idx] = usize::MAX;
-        }
-        touched.clear();
-
-        triangular_matmul(
-            MatMut::from_column_major_slice_mut(&mut m_buf, side, side),
-            BlockStructure::TriangularUpper,
-            Accum::Replace,
-            MatRef::from_column_major_slice(&u_buf[..side * mr], side, mr),
-            BlockStructure::Rectangular,
-            MatRef::from_row_major_slice(&vt_buf[..mr * side], mr, side),
-            BlockStructure::Rectangular,
-            1.0,
-            Par::Seq,
-        );
-
-        for (_, a) in &block.singletons {
-            values.push(2.0 * a.value * m_buf[a.row + a.col * side]);
-        }
-        for (_, ai) in &block.rows[p..] {
-            let mut value = 0.0;
-            for a in ai {
-                let m = m_buf[a.row + a.col * side];
-                value += if a.row == a.col {
-                    a.value * m
-                } else {
-                    2.0 * a.value * m
-                };
-            }
-            values.push(value);
-        }
-        emit(p, &values);
-    }
 }
 
 fn add_entry<const LOWER_ONLY: bool>(
@@ -1012,6 +1657,100 @@ mod lower_tests {
                         assert!(
                             diff <= 1e-12 * (1.0 + expected.abs()),
                             "threads={threads} mismatch at ({i},{j}): actual={actual} expected={expected} diff={diff}"
+                        );
+                    } else {
+                        assert_eq!(lower[(i, j)].to_bits(), poison.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_plan_batched_heavy_and_mixed_light_match_reference_on_odd_side() {
+        let side = 35usize; // non-multiple of 4, >= 32 (exercises dgemm + direct_4col tail + batch4)
+        let width = side * (side + 1) / 2;
+        let svec_of = |i: usize, j: usize| {
+            let (r, c) = if i <= j { (i, j) } else { (j, i) };
+            c * (c + 1) / 2 + r
+        };
+        let mut row_entries: Vec<Vec<(usize, f64)>> = Vec::new();
+        // Mix nnz=1 (diag and off-diag), nnz=2, nnz=3, nnz=5, nnz=9 so both light and heavy
+        // sets have >= 12 rows (exercising 4-row batches and <4 tails in serial and parallel).
+        for k in 0..30 {
+            let i = k % (side - 1);
+            let j = i + 1 + (k / (side - 1));
+            row_entries.push(vec![(svec_of(i, j % side), 0.7 - 0.01 * k as f64)]);
+        }
+        for k in 0..16 {
+            let a = (k * 3) % side;
+            let b = (a + 5) % side;
+            let c = (a + 11) % side;
+            row_entries.push(vec![(svec_of(a, a), 0.9), (svec_of(b, c), -0.4)]);
+        }
+        for k in 0..19 {
+            let mut row = Vec::new();
+            let count = if k % 2 == 0 { 5 } else { 9 };
+            for t in 0..count {
+                let a = (k * 7 + t * 5) % side;
+                let b = (k * 11 + t * 3 + 1) % side;
+                let col = svec_of(a, b);
+                if !row.iter().any(|&(c, _)| c == col) {
+                    row.push((col, if t % 2 == 0 { 0.6 } else { -0.35 }));
+                }
+            }
+            row_entries.push(row);
+        }
+        let m = row_entries.len();
+        let mut b_matrix = crate::SparseCoo {
+            shape: [m, width],
+            row: Vec::new(),
+            col: Vec::new(),
+            value: Vec::new(),
+        };
+        for (r, entries) in row_entries.iter().enumerate() {
+            for &(c, v) in entries {
+                b_matrix.row.push(r);
+                b_matrix.col.push(c);
+                b_matrix.value.push(v);
+            }
+        }
+        let blocks = vec![side];
+        let form = BlockPsdEquality {
+            b_matrix,
+            b: vec![0.0; m],
+            c: vec![0.0; width],
+            scales: crate::expected_scales(&blocks, width).unwrap(),
+            blocks: blocks.clone(),
+            objective_offset: 0.0,
+            source_objective_sign: 1,
+        };
+        let mut scaling = PsdBlockDiagonal::identity(&blocks).unwrap();
+        update_scaling(&mut scaling, 3);
+        let kernel = SparseSchur::new(&form).unwrap();
+        let plan = kernel.blocks[0].fast_plan.as_ref().unwrap();
+        assert!(plan.light_rows.len() >= 10);
+        assert!(plan.heavy_rows.len() >= 10);
+
+        let mut reference = Matrix::zeros(m, m);
+        kernel
+            .assemble_blocks_into(&scaling, &mut reference)
+            .unwrap();
+        let poison = f64::from_bits(0x7ff8_0000_0000_0077);
+        for threads in [1usize, 4usize] {
+            let mut lower = Matrix::from_fn(m, m, |i, j| if i < j { poison } else { -55.0 });
+            kernel
+                .assemble_blocks_lower_parallel_into(&scaling, &mut lower, threads)
+                .unwrap();
+            for j in 0..m {
+                for i in 0..m {
+                    if i >= j {
+                        let expected = reference[(i, j)];
+                        let actual = lower[(i, j)];
+                        let diff = (actual - expected).abs();
+                        assert!(
+                            diff <= 1e-12 * (1.0 + expected.abs()),
+                            "threads={threads} mismatch at ({i},{j}): actual={actual} expected={expected}"
                         );
                     } else {
                         assert_eq!(lower[(i, j)].to_bits(), poison.to_bits());

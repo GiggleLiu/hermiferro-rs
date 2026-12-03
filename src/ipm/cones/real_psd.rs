@@ -95,6 +95,7 @@ struct RealPsdData {
     wvec: Vec<f64>,
     dual_step: CachedRealStep,
     primal_step: CachedRealStep,
+    primal_binding: bool,
 }
 
 /// Real symmetric PSD cone of matrix side `n` (`numel = n(n+1)/2`, `degree = n`).
@@ -141,6 +142,7 @@ impl RealPsdCone {
                 wvec: vec![0.0; numel],
                 dual_step: CachedRealStep::new(numel),
                 primal_step: CachedRealStep::new(numel),
+                primal_binding: false,
             }),
         };
         cone.set_identity_scaling();
@@ -425,10 +427,22 @@ impl RealPsdCone {
         step_s: &mut [f64],
         sigma_mu: f64,
     ) {
-        shift.copy_from_slice(step_z);
-        self.mul_w(false, step_z, shift);
-        shift.copy_from_slice(step_s);
-        self.mul_winv(true, step_s, shift);
+        if self.n > 1 && self.data.dual_step.matches(step_z) {
+            for (dst, &(_, val)) in step_z.iter_mut().zip(&self.data.dual_step.entries) {
+                *dst = val;
+            }
+        } else {
+            shift.copy_from_slice(step_z);
+            self.mul_w(false, step_z, shift);
+        }
+        if self.n > 1 && self.data.primal_step.matches(step_s) {
+            for (dst, &(_, val)) in step_s.iter_mut().zip(&self.data.primal_step.entries) {
+                *dst = val;
+            }
+        } else {
+            shift.copy_from_slice(step_s);
+            self.mul_winv(true, step_s, shift);
+        }
         self.circ_op(shift, step_s, step_z);
         self.scaled_unit_shift(shift, -sigma_mu);
     }
@@ -546,22 +560,99 @@ impl RealPsdCone {
     }
 
     pub fn step_length(&mut self, dz: &[f64], ds: &[f64], cap: f64) -> (f64, f64) {
+        self.step_length_inner(dz, ds, cap, false)
+    }
+
+    pub(crate) fn joint_step_length(&mut self, dz: &[f64], ds: &[f64], cap: f64) -> f64 {
+        let (az, a_s) = self.step_length_inner(dz, ds, cap, true);
+        az.min(a_s)
+    }
+
+    fn step_length_inner(
+        &mut self,
+        dz: &[f64],
+        ds: &[f64],
+        cap: f64,
+        couple_cap: bool,
+    ) -> (f64, f64) {
         let n = self.n;
         if n == 0 {
             return (cap, cap);
         }
-        let check_cap = self.data.implicit && (4..=16).contains(&n);
         if n == 1 {
             let isq = self.data.lambda_inv_sqrt[0];
             let r = self.data.r[0];
             let ri = self.data.r_inv[0];
             let az = scalar_step(dz[0] * (r * r) * (isq * isq), cap);
-            let a_s = scalar_step(ds[0] * (ri * ri) * (isq * isq), cap);
+            let a_s = scalar_step(
+                ds[0] * (ri * ri) * (isq * isq),
+                if couple_cap { az } else { cap },
+            );
             return (az, a_s);
         }
         let d = &mut *self.data;
         d.dual_step.valid = false;
         d.primal_step.valid = false;
+        let eval_first_primal = couple_cap && d.primal_binding;
+        if eval_first_primal {
+            congruence(
+                self.threads,
+                n,
+                &d.r_inv,
+                true,
+                ds,
+                &mut d.wvec,
+                &mut d.w1,
+                &mut d.w2,
+                &mut d.w3,
+            );
+            d.primal_step.remember(ds, &d.wvec);
+            let check_cap_s = d.implicit && n >= 4 && (n <= 16 || cap < 1.0);
+            let a_s = psd_step_component(
+                self.threads,
+                n,
+                &d.wvec,
+                &d.lambda_inv_sqrt,
+                cap,
+                check_cap_s,
+                &mut d.eigen,
+                &mut d.cap_llt,
+                &mut d.w1,
+                &mut d.w2,
+            );
+            congruence(
+                self.threads,
+                n,
+                &d.r,
+                false,
+                dz,
+                &mut d.wvec,
+                &mut d.w1,
+                &mut d.w2,
+                &mut d.w3,
+            );
+            d.dual_step.remember(dz, &d.wvec);
+            if a_s <= 0.0 {
+                return (a_s, a_s);
+            }
+            let check_cap_z = d.implicit && n >= 4;
+            let az = psd_step_component(
+                self.threads,
+                n,
+                &d.wvec,
+                &d.lambda_inv_sqrt,
+                a_s,
+                check_cap_z,
+                &mut d.eigen,
+                &mut d.cap_llt,
+                &mut d.w1,
+                &mut d.w2,
+            );
+            if az < a_s {
+                d.primal_binding = false;
+            }
+            return (az, a_s);
+        }
         congruence(
             self.threads,
             n,
@@ -574,13 +665,14 @@ impl RealPsdCone {
             &mut d.w3,
         );
         d.dual_step.remember(dz, &d.wvec);
+        let check_cap_z = d.implicit && n >= 4 && (n <= 16 || cap < 1.0);
         let az = psd_step_component(
             self.threads,
             n,
             &d.wvec,
             &d.lambda_inv_sqrt,
             cap,
-            check_cap,
+            check_cap_z,
             &mut d.eigen,
             &mut d.cap_llt,
             &mut d.w1,
@@ -598,18 +690,26 @@ impl RealPsdCone {
             &mut d.w3,
         );
         d.primal_step.remember(ds, &d.wvec);
+        let cap_s = if couple_cap { az } else { cap };
+        if cap_s <= 0.0 {
+            return (az, cap_s);
+        }
+        let check_cap_s = d.implicit && n >= 4 && (n <= 16 || cap_s < 1.0 || couple_cap);
         let a_s = psd_step_component(
             self.threads,
             n,
             &d.wvec,
             &d.lambda_inv_sqrt,
-            cap,
-            check_cap,
+            cap_s,
+            check_cap_s,
             &mut d.eigen,
             &mut d.cap_llt,
             &mut d.w1,
             &mut d.w2,
         );
+        if couple_cap && a_s < az {
+            d.primal_binding = true;
+        }
         (az, a_s)
     }
 
