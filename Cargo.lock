@@ -325,6 +325,7 @@ dependencies = [
  "num-complex",
  "serde",
  "serde_json",
+ "threadteam",
 ]
 
 [[package]]
